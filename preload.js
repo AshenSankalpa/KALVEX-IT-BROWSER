@@ -1,5 +1,38 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// --- Hardware setup backup (see hardware-mirror.js) ---
+// Reads only the hardware part of the page's session store, so sign-in tokens
+// never leave the page. Storage can be unavailable on error pages, hence try.
+function readHardwareSetup() {
+  let live = null;
+  try {
+    live = JSON.parse(localStorage.getItem('virel-pos-storage')).state.hardware || null;
+  } catch (err) { /* no session store (signed out / expired) */ }
+  return {
+    saved: localStorage.getItem('virel-hardware-config'),
+    assignments: localStorage.getItem('terminal_hardware_config'),
+    live
+  };
+}
+
+function writeHardwareSetup(writes) {
+  for (const [key, value] of Object.entries(writes || {})) localStorage.setItem(key, value);
+}
+
+async function syncHardwareSetup() {
+  try {
+    writeHardwareSetup(await ipcRenderer.invoke('hardware-mirror-sync', readHardwareSetup()));
+  } catch (err) { /* retried on the next tick */ }
+}
+
+try {
+  writeHardwareSetup(ipcRenderer.sendSync('hardware-mirror-load', readHardwareSetup()));
+} catch (err) {
+  console.warn('[Hardware] could not restore the saved setup:', err.message);
+}
+setInterval(syncHardwareSetup, 2000);
+window.addEventListener('pagehide', syncHardwareSetup);
+
 contextBridge.exposeInMainWorld('electronAPI', {
   // --- Legacy handlers (kept for backward compatibility with existing POS code) ---
   printReceipt: (options) => ipcRenderer.send('print-receipt', options),
@@ -43,6 +76,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getHardwareConfig: () => ipcRenderer.invoke('get-hardware-config'),
   saveHardwareConfig: (config) => ipcRenderer.invoke('save-hardware-config', config),
   checkHardware: () => ipcRenderer.invoke('check-hardware'),
+  // Forgets ALL hardware setup on this terminal, after a native confirmation
+  // (same as Ctrl+Shift+H), then reloads. Returns { success, cancelled?, error? }.
+  resetHardwareConfig: () => ipcRenderer.invoke('reset-hardware-config'),
 
   // --- Quick diagnostic: just the printer names, for startup logging ---
   // Returns: Promise<string[]>

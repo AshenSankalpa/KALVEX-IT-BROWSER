@@ -1,10 +1,11 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const Store = require('electron-store');
+const { createHardwareMirror } = require('./hardware-mirror');
 
 const POS_URL = 'https://virelpos.kalvexit.com';
 
@@ -230,6 +231,12 @@ function createWindow() {
     // 4. Ctrl + Shift + P: Windows Native Print Dialog එක බැලීමට
     if (input.control && input.shift && input.key.toLowerCase() === 'p') {
       mainWindow.webContents.print({ silent: false });
+      event.preventDefault();
+    }
+
+    // 5. Ctrl + Shift + H: Reset the saved hardware setup (asks to confirm first)
+    if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'h') {
+      confirmAndResetHardware();
       event.preventDefault();
     }
   });
@@ -1824,6 +1831,56 @@ ipcMain.handle('print-thermal', async (event, payload, ...args) => {
 
   return { ...printResult, drawer: drawerResult };
 });
+
+// ============================================================
+// HARDWARE SETUP BACKUP + MANUAL RESET (see hardware-mirror.js)
+// ============================================================
+//
+// Logout and session expiry are handled entirely by the web page; this app
+// keeps a copy of the page's hardware setup outside that session data. Editing
+// stays on the page's Hardware Setup screen. This reset is the only thing in
+// this app that erases the setup.
+const hardwareMirror = createHardwareMirror({ ipcMain, getStore: () => hardwareStore, appUrl: POS_URL });
+let hardwareResetPrompt = null;
+
+async function resetHardwareAfterConfirm() {
+  if (!mainWindow || mainWindow.isDestroyed()) return { success: false, error: 'main window not available' };
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Cancel', 'Reset hardware setup'],
+    defaultId: 0,
+    cancelId: 0,
+    message: 'Reset the hardware setup on this terminal?',
+    detail: 'All printer and device assignments will be erased and must be set up again. ' +
+      'The POS will reload. Sales and sign-in data are not touched.'
+  });
+  if (response !== 1) return { success: false, cancelled: true };
+
+  try {
+    await hardwareMirror.reset(mainWindow); // throws before anything is erased if offline
+    stopHardwareRecheck();
+    lastAnnouncedSignature = '';
+    hardwareStore?.set({ printers: {}, serialPorts: {}, preferences: {} });
+    applyPrinterMapping();
+    return { success: true };
+  } catch (err) {
+    console.error('[Hardware] reset failed:', err);
+    dialog.showErrorBox('Hardware reset incomplete', `${err.message}
+
+Check the internet connection and try again.`);
+    return { success: false, error: err.message };
+  }
+}
+
+// One prompt at a time, however often the shortcut or the page asks.
+function confirmAndResetHardware() {
+  if (!hardwareResetPrompt) {
+    hardwareResetPrompt = resetHardwareAfterConfirm().finally(() => { hardwareResetPrompt = null; });
+  }
+  return hardwareResetPrompt;
+}
+
+ipcMain.handle('reset-hardware-config', () => confirmAndResetHardware());
 
 app.whenReady().then(() => {
   // Saved printer selection must be live before the first print request can
