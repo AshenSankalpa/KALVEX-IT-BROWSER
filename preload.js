@@ -126,6 +126,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // would silently drop a positional printer name.
   printRawSilent: (...args) => ipcRenderer.invoke('print-raw-silent', ...args),
 
+  // --- Network (LAN) receipt printers, raw TCP; local network addresses only ---
+  // probeLanPrinter(host, port) -> { success, message }; sends nothing.
+  // printRawLan(base64, host, port) -> { success, message, error }.
+  probeLanPrinter: (host, port) => ipcRenderer.invoke('probe-lan-printer', { host, port }),
+  printRawLan: (base64Data, host, port) => ipcRenderer.invoke('print-raw-lan', { host, port, base64Data }),
+
   // --- Cash drawer kick (no printing, no paper feed) ---
   // payload?: { deviceName?: string, printerName?: string } — defaults to
   // the cashier printer. Returns: Promise<{ success: boolean, error: string | null }>
