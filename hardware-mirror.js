@@ -22,7 +22,7 @@ const MAX_JSON_CHARS = 200000;
 
 const DEVICES = [
   'labelPrinter', 'billPrinter', 'kitchenPrinter', 'barPrinter',
-  'quotationPrinter', 'scanner', 'cashDrawer', 'barcodeScale'
+  'quotationPrinter', 'a4Printer', 'scanner', 'cashDrawer', 'barcodeScale'
 ];
 const DEVICE_FIELDS = ['name', 'connectionType', 'ipAddress', 'port', 'qzPrinterName'];
 

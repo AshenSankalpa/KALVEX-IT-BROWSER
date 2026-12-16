@@ -132,6 +132,32 @@ contextBridge.exposeInMainWorld('electronAPI', {
   probeLanPrinter: (host, port) => ipcRenderer.invoke('probe-lan-printer', { host, port }),
   printRawLan: (base64Data, host, port) => ipcRenderer.invoke('print-raw-lan', { host, port, base64Data }),
 
+  // --- A4 reports: print the page on screen to the named A4 printer ---
+  // printPageToPrinter(name, landscape) -> { success, error }. An 80mm report
+  // still goes to the cashier printer. success: false means nothing was sent,
+  // so the page may open its print dialog. A4 documents need no extra call:
+  // printReceiptSilent(html, name, 'A4').
+  printPageToPrinter: (printerName, landscape) => {
+    if (typeof printerName !== 'string' || !printerName.trim() || printerName.length > 220) {
+      return Promise.resolve({ success: false, error: 'No printer named.' });
+    }
+    return ipcRenderer.invoke('print-page-to-printer', { printerName, landscape: !!landscape });
+  },
+
+  // --- "Remember password": username and password only, never the PIN ---
+  // Only these two fields are passed on; anything else (a pin) stops here.
+  // getSavedLogin() -> { success, credentials: { username, password } | null }
+  saveLogin: (input) => {
+    const username = input && input.username;
+    const password = input && input.password;
+    if (typeof username !== 'string' || !username || typeof password !== 'string' || !password) {
+      return Promise.resolve({ success: false, error: 'A username and password are both needed.' });
+    }
+    return ipcRenderer.invoke('saved-login-save', { username, password });
+  },
+  getSavedLogin: () => ipcRenderer.invoke('saved-login-load'),
+  clearSavedLogin: () => ipcRenderer.invoke('saved-login-clear'),
+
   // --- Cash drawer kick (no printing, no paper feed) ---
   // payload?: { deviceName?: string, printerName?: string } — defaults to
   // the cashier printer. Returns: Promise<{ success: boolean, error: string | null }>
