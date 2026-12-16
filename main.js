@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -6,11 +6,28 @@ const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const Store = require('electron-store');
 const { createHardwareMirror } = require('./hardware-mirror');
+const { registerPrintScheme, servePrintPages, loadPrintHtml, printOnce } = require('./print-page');
+const { guardNavigation, recoverFromFailures } = require('./window-safety');
 
 const POS_URL = 'https://virelpos.kalvexit.com';
 
 let mainWindow;
 let hardwareStartupCheckDone = false;
+
+registerPrintScheme();
+
+// No application menu: Electron's default one carries reload, developer tools,
+// zoom and close shortcuts that a till must not react to.
+Menu.setApplicationMenu(null);
+
+// A second copy would fight over the same storage and printers.
+const isPrimaryInstance = app.requestSingleInstanceLock();
+if (!isPrimaryInstance) app.quit();
+app.on('second-instance', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+});
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -28,14 +45,16 @@ function createWindow() {
     }
   });
 
-  mainWindow.loadURL(POS_URL);
+  guardNavigation(mainWindow, POS_URL);
+  recoverFromFailures(mainWindow, POS_URL);
+  mainWindow.loadURL(POS_URL).catch((err) => console.error('[Window] first load failed:', err.message));
 
   // Web App එකෙන් window.print() කැඳවූ විටද Cashier Silent Print ක්‍රියාත්මක වීම
   mainWindow.webContents.on('did-finish-load', () => {
     // First load only (this event fires again on every reload/navigation):
     // verify the printers saved in the hardware config are still there. Runs
     // after the page loads so the notification toast has somewhere to render.
-    if (!hardwareStartupCheckDone) {
+    if (!hardwareStartupCheckDone && mainWindow.webContents.getURL().startsWith(POS_URL)) {
       hardwareStartupCheckDone = true;
       runStartupHardwareCheck();
     }
@@ -209,8 +228,9 @@ function createWindow() {
 
   // Keyboard Shortcuts (Window Controls & Navigation)
   mainWindow.webContents.on('before-input-event', (event, input) => {
-    // 1. Escape හෝ F11: Kiosk Mode එකෙන් අයින් වී සාමාන්‍ය Window එකක් වීම (Window Controls පෙනේ)
-    if (input.key === 'Escape' || input.key === 'F11') {
+    // 1. Ctrl + Shift + K: Kiosk Mode එකෙන් අයින් වීම / නැවත ඇතුල් වීම.
+    // Escape and F11 are deliberately left to the POS page (close dialogs, shortcuts).
+    if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'k') {
       const isKiosk = mainWindow.isKiosk();
       mainWindow.setKiosk(!isKiosk);
       event.preventDefault();
@@ -714,7 +734,7 @@ async function printRawSilentJob(data, ...rest) {
 
 ipcMain.handle('print-raw-silent', (event, data, ...rest) => printRawSilentJob(data, ...rest));
 
-// Kiosk toggle for touch terminals (same effect as the Escape/F11 shortcut)
+// Kiosk toggle for touch terminals (same effect as the Ctrl+Shift+K shortcut)
 ipcMain.handle('toggle-kiosk', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
   const next = !mainWindow.isKiosk();
@@ -788,6 +808,23 @@ ipcMain.on('print-receipt', async (event, options = {}) => {
   });
 });
 
+// Shared by the two legacy HTML channels below. Never throws.
+async function printHtmlInHiddenWindow(html, deviceName, label) {
+  const workerWindow = new BrowserWindow({
+    show: false,
+    webPreferences: { nodeIntegration: false }
+  });
+  try {
+    await loadPrintHtml(workerWindow, String(html || ''));
+    const result = await printOnce(workerWindow, { silent: true, deviceName });
+    if (!result.success) console.error(`${label} Print Error:`, result.failureReason);
+  } catch (err) {
+    console.error(`${label} Print Error:`, err.message);
+  } finally {
+    if (!workerWindow.isDestroyed()) workerWindow.destroy();
+  }
+}
+
 // 2. KITCHEN KOT AUTO-PRINT
 ipcMain.on('print-kot', async (event, kotHtml) => {
   const kitchenPrinter = DEFAULT_DEVICE_NAMES.kitchen;
@@ -798,22 +835,7 @@ ipcMain.on('print-kot', async (event, kotHtml) => {
     return;
   }
 
-  let workerWindow = new BrowserWindow({
-    show: false,
-    webPreferences: { nodeIntegration: false }
-  });
-
-  workerWindow.loadURL(`data:text/html;charset=utf-8,${encodeURI(kotHtml)}`);
-
-  workerWindow.webContents.on('did-finish-load', () => {
-    workerWindow.webContents.print({
-      silent: true,
-      deviceName: matched
-    }, (success, errorType) => {
-      if (!success) console.error('Kitchen Print Error:', errorType);
-      workerWindow.close();
-    });
-  });
+  await printHtmlInHiddenWindow(kotHtml, matched, 'Kitchen');
 });
 
 // 3. BARCODE STICKER LABEL AUTO-PRINT
@@ -826,22 +848,7 @@ ipcMain.on('print-barcode', async (event, barcodeHtml) => {
     return;
   }
 
-  let workerWindow = new BrowserWindow({
-    show: false,
-    webPreferences: { nodeIntegration: false }
-  });
-
-  workerWindow.loadURL(`data:text/html;charset=utf-8,${encodeURI(barcodeHtml)}`);
-
-  workerWindow.webContents.on('did-finish-load', () => {
-    workerWindow.webContents.print({
-      silent: true,
-      deviceName: matched
-    }, (success, errorType) => {
-      if (!success) console.error('Barcode Print Error:', errorType);
-      workerWindow.close();
-    });
-  });
+  await printHtmlInHiddenWindow(barcodeHtml, matched, 'Barcode');
 });
 
 // ============================================================
@@ -1429,12 +1436,7 @@ async function printSilentJob({ type, htmlContent, settings = {} } = {}) {
       finish({ success: false, error: 'print-timeout' });
     }, PRINT_TIMEOUT_MS);
 
-    win.webContents.once('did-fail-load', (event, errorCode, errorDescription) => {
-      console.error(`Print job load failed (type: ${type}):`, errorDescription);
-      finish({ success: false, error: errorDescription || `load-failed-${errorCode}` });
-    });
-
-    win.webContents.once('did-finish-load', async () => {
+    const printLoaded = async () => {
       // Reset to 1.0: no hardware result or diagnostic log came back on the
       // 0.85 attempt, and this round switches the shrink mechanism to a CSS
       // transform on <html> instead (see insertCSS below) — same reasoning
@@ -1522,9 +1524,14 @@ async function printSilentJob({ type, htmlContent, settings = {} } = {}) {
           });
         }
       );
-    });
+    };
 
-    win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(fullHtml)}`);
+    loadPrintHtml(win, fullHtml)
+      .then(() => (settled ? null : printLoaded()))
+      .catch((err) => {
+        console.error(`Print job load failed (type: ${type}):`, err.message);
+        finish({ success: false, error: err.message });
+      });
   });
 }
 
@@ -1651,7 +1658,7 @@ async function printReceiptSilentJob(payload, ...args) {
       }
     });
 
-    await printWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    await loadPrintHtml(printWin, html);
     printWin.webContents.setZoomFactor(zoomFactor);
 
     // CSS transform on <html> as the shrink mechanism — hardware-confirmed
@@ -1728,10 +1735,6 @@ async function printReceiptSilentJob(payload, ...args) {
     // size (still on the SAME device) trades exact 72mm/48mm sizing for the job
     // actually printing, rather than failing outright on a driver that can't
     // take a custom size at all.
-    const printOnce = (options) => new Promise((res) => {
-      printWin.webContents.print(options, (success, failureReason) => res({ success, failureReason }));
-    });
-
     const baseOptions = {
       silent: true,
       printBackground: true,
@@ -1755,7 +1758,7 @@ async function printReceiptSilentJob(payload, ...args) {
     // SEPARATE additional scale layered on top of whatever was rendered, so
     // setting both to 90 would compound to 0.9 x 0.9 = 0.81 (a 19% shrink),
     // not the intended 10%.
-    const first = await printOnce({
+    const first = await printOnce(printWin, {
       ...baseOptions,
       pageSize: { width: widthMicrons, height: customHeight },
       scaleFactor: 100
@@ -1765,13 +1768,21 @@ async function printReceiptSilentJob(payload, ...args) {
       return { success: true, error: null };
     }
 
+    // No answer is not a failure: the slip may still print, so never resend it.
+    const unconfirmed = {
+      success: false,
+      error: `${printerName} did not confirm the print. Check the printer before printing again.`
+    };
+    if (first.timedOut) return unconfirmed;
+
     console.error(
       `Printing to ${printerName} with custom pageSize (${widthMicrons}x${customHeight} microns) failed:`,
       first.failureReason,
       '— retrying with the printer driver\'s own default page size (same device, no fallback printer).'
     );
 
-    const second = await printOnce(baseOptions);
+    const second = await printOnce(printWin, baseOptions);
+    if (second.timedOut) return unconfirmed;
 
     if (second.success) {
       console.warn(
@@ -1883,6 +1894,8 @@ function confirmAndResetHardware() {
 ipcMain.handle('reset-hardware-config', () => confirmAndResetHardware());
 
 app.whenReady().then(() => {
+  if (!isPrimaryInstance) return;
+  servePrintPages();
   // Saved printer selection must be live before the first print request can
   // arrive; both steps are non-throwing (failures fall back to factory names).
   initHardwareStore();
