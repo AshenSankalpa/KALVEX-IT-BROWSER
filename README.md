@@ -20,6 +20,16 @@ Escape and F11 go to the POS page.
 - 80mm report screens print on the cashier printer. A4 reports open the print dialog.
 - Network (LAN) printers are reached over raw TCP, local network addresses only.
 
+## A4 printer and saved login
+
+- A printer named `A4printer` in Windows receives every A4 document and A4 report. Without it, the earlier behaviour applies.
+- The POS page can rename a printer to `A4printer` (the terminal asks first). Windows may require an administrator.
+- "Remember password" keeps a username and password, encrypted for the Windows account. The PIN is never stored.
+
+Page API: `getA4Printer()`, `setA4Printer(name)`, `saveLogin({ username, password })`, `getSavedLogin()`, `clearSavedLogin()`.
+
+Electron tests: `npm run test:electron`.
+
 ## Building a release
 
 Set the version in `package.json`, then build from a short path such as

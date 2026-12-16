@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -8,7 +8,9 @@ const Store = require('electron-store');
 const { createHardwareMirror } = require('./hardware-mirror');
 const { registerPrintScheme, servePrintPages, loadPrintHtml, printOnce } = require('./print-page');
 const { guardNavigation, recoverFromFailures } = require('./window-safety');
-const { measurePrintHeight, rollHeightFor, isSheetPrinter } = require('./print-layout');
+const { measurePrintHeight, rollHeightFor, isSheetPrinter, forgetPrinter } = require('./print-layout');
+const { A4_NAME, createA4Printer, registerA4PrinterIpc } = require('./a4-printer');
+const { createSavedLogin, registerSavedLoginIpc } = require('./saved-login');
 const { createReportPrinter } = require('./report-print');
 const lanPrinter = require('./lan-printer');
 
@@ -781,7 +783,41 @@ ipcMain.handle('close-window', () => {
 // standing rule (see resolvePrinterName's comment below) is that a printer
 // mismatch/failure must fail loudly rather than risk cross-printing a
 // receipt onto whatever printer happens to be set as Windows default.
+// Printers that do receipt, ticket or label work: none may become the A4 printer.
+function receiptPrinterNames() {
+  const names = Object.values(DEFAULT_DEVICE_NAMES);
+  const devices = hardwareStore?.get('webSetup')?.record?.devices || {};
+  for (const key of ['billPrinter', 'kitchenPrinter', 'barPrinter', 'labelPrinter']) {
+    const device = devices[key];
+    if (device?.qzPrinterName && !(key === 'billPrinter' && device.settings?.paperWidth === 'A4')) {
+      names.push(device.qzPrinterName);
+    }
+  }
+  return names.filter((name) => typeof name === 'string' && name.toLowerCase() !== A4_NAME.toLowerCase());
+}
+
+const a4Printer = createA4Printer({
+  listPrinters: async () => (mainWindow && !mainWindow.isDestroyed()
+    ? mainWindow.webContents.getPrintersAsync()
+    : []),
+  receiptPrinters: receiptPrinterNames,
+  isSheetPrinter,
+  forgetPrinter,
+  confirm: async (printerName) => {
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question',
+      buttons: ['Rename', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      message: `Rename "${printerName}" to ${A4_NAME}?`,
+      detail: 'This renames the printer in Windows. Other programs that print to the old name will need it chosen again.'
+    });
+    return response === 0;
+  }
+});
+
 const printReport = createReportPrinter({
+  getA4Printer: () => a4Printer.target(),
   getCashier: async () => {
     const { matched, available } = await resolvePrinterName(DEFAULT_DEVICE_NAMES.cashier);
     if (!matched) {
@@ -1596,6 +1632,11 @@ async function printReceiptSilentJob(payload, ...args) {
 
     console.log(`[Electron Print] print-receipt-silent — requested deviceName: "${printerName}"`);
 
+    // Once a printer has been named A4printer, every A4 document goes to it,
+    // whichever printer the page asked for.
+    const a4Name = paperWidth === 'A4' && !isLabel ? await a4Printer.target() : null;
+    if (a4Name) printerName = a4Name;
+
     // Fail fast, before spinning up a headless window, on an unresolvable
     // printer name — see resolvePrinterName's own comment for why this is an
     // exact match only, not a "contains" guess.
@@ -1636,7 +1677,7 @@ async function printReceiptSilentJob(payload, ...args) {
 
     // A4 is honoured on a sheet printer. Aimed at a receipt printer it keeps the
     // roll layout, which is readable; a real A4 page there would be cut off.
-    const isSheet = paperWidth === 'A4' && !isLabel && await isSheetPrinter(printerName);
+    const isSheet = !!a4Name || (paperWidth === 'A4' && !isLabel && await isSheetPrinter(printerName));
     const sheetName = isSheet && /size\s*:\s*A5/i.test(html) ? 'A5' : 'A4';
     if (isSheet) widthMicrons = sheetName === 'A5' ? 148000 : 210000;
 
@@ -1924,6 +1965,25 @@ function fromPosPage(event) {
     return false;
   }
 }
+
+// The A4 printer and the saved login are for the POS page in the main window only.
+const fromMainPage = (event) => event.sender === mainWindow?.webContents && fromPosPage(event);
+
+let loginStore;
+function getLoginStore() {
+  if (loginStore === undefined) {
+    try {
+      loginStore = new Store({ name: 'terminal-login', clearInvalidConfig: true });
+    } catch (err) {
+      console.error('[Login] could not open the saved-login file:', err.message);
+      loginStore = null;
+    }
+  }
+  return loginStore;
+}
+
+registerA4PrinterIpc(ipcMain, a4Printer, fromMainPage);
+registerSavedLoginIpc(ipcMain, createSavedLogin({ safeStorage, getStore: getLoginStore }), fromMainPage);
 
 ipcMain.handle('probe-lan-printer', (event, { host, port } = {}) => (
   fromPosPage(event) ? lanPrinter.probe(host, port) : { success: false, message: 'Not allowed.' }

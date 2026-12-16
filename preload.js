@@ -132,6 +132,35 @@ contextBridge.exposeInMainWorld('electronAPI', {
   probeLanPrinter: (host, port) => ipcRenderer.invoke('probe-lan-printer', { host, port }),
   printRawLan: (base64Data, host, port) => ipcRenderer.invoke('print-raw-lan', { host, port, base64Data }),
 
+  // --- A4 printer (the Windows printer named "A4printer") ---
+  // getA4Printer() -> { success, configured, printers: [{ name, isDefault,
+  //   isA4Printer, isReceiptPrinter }] }
+  // setA4Printer(name) asks at the terminal, then renames that Windows printer
+  //   -> { success, name, oldName } or { success: false, code, error }. Codes:
+  //   BAD_NAME, NOT_FOUND, NAME_IN_USE, RECEIPT_PRINTER, NOT_SHEET, CANCELLED,
+  //   PERMISSION, BUSY, NOT_ALLOWED, FAILED.
+  getA4Printer: () => ipcRenderer.invoke('a4-printer-status'),
+  setA4Printer: (printerName) => {
+    if (typeof printerName !== 'string' || !printerName.trim() || printerName.length > 220) {
+      return Promise.resolve({ success: false, code: 'BAD_NAME', error: 'Choose a printer from the list.' });
+    }
+    return ipcRenderer.invoke('a4-printer-rename', { printerName });
+  },
+
+  // --- "Remember password": username and password only, never the PIN ---
+  // Only these two fields are passed on; anything else (a pin) stops here.
+  // getSavedLogin() -> { success, credentials: { username, password } | null }
+  saveLogin: (input) => {
+    const username = input && input.username;
+    const password = input && input.password;
+    if (typeof username !== 'string' || !username || typeof password !== 'string' || !password) {
+      return Promise.resolve({ success: false, error: 'A username and password are both needed.' });
+    }
+    return ipcRenderer.invoke('saved-login-save', { username, password });
+  },
+  getSavedLogin: () => ipcRenderer.invoke('saved-login-load'),
+  clearSavedLogin: () => ipcRenderer.invoke('saved-login-clear'),
+
   // --- Cash drawer kick (no printing, no paper feed) ---
   // payload?: { deviceName?: string, printerName?: string } — defaults to
   // the cashier printer. Returns: Promise<{ success: boolean, error: string | null }>

@@ -1,7 +1,7 @@
 // window.print() in the POS page, which its report screens use. A report laid
 // out for a receipt roll goes straight to the cashier printer at its own
-// length; an A4 report opens the Windows print dialog so a sheet printer can be
-// chosen.
+// length. An A4 report goes to A4printer if there is one, and otherwise opens
+// the Windows print dialog so a sheet printer can be chosen.
 
 const { measurePrintHeight, rollHeightFor } = require('./print-layout');
 const { printOnce } = require('./print-page');
@@ -27,7 +27,7 @@ const LAYOUT_SCRIPT = `
   })()
 `;
 
-function createReportPrinter({ getCashier, getRollWidth, notify }) {
+function createReportPrinter({ getCashier, getRollWidth, getA4Printer, notify }) {
   let busy = false;
 
   async function printRoll(contents, cashier) {
@@ -66,15 +66,33 @@ function createReportPrinter({ getCashier, getRollWidth, notify }) {
   }
 
   // The dialog waits for the user, so there is no time limit on this one.
-  async function printSheet(contents, landscape) {
-    const key = await contents.insertCSS(`@media print { ${HIDE_OVERLAYS} }`);
-    await new Promise((resolve) => {
+  function showDialog(contents, landscape) {
+    return new Promise((resolve) => {
       contents.print({ silent: false, printBackground: true, pageSize: 'A4', landscape }, (success, reason) => {
         if (!success) console.warn('[Report] dialog closed without printing:', reason);
         resolve();
       });
     });
-    await contents.removeInsertedCSS(key).catch(() => {});
+  }
+
+  async function printSheet(contents, landscape) {
+    const key = await contents.insertCSS(`@media print { ${HIDE_OVERLAYS} }`);
+    try {
+      const a4 = await getA4Printer();
+      if (!a4) {
+        await showDialog(contents, landscape);
+        return;
+      }
+      const result = await printOnce({ webContents: contents },
+        { silent: true, printBackground: true, deviceName: a4, pageSize: 'A4', landscape });
+      if (result.success) return;
+      console.error(`[Report] ${a4} failed:`, result.failureReason);
+      // No answer may still mean it prints, so only a clear failure is retried.
+      if (result.timedOut) notify(`${a4} did not confirm the report. Check the printer before printing again.`);
+      else await showDialog(contents, landscape);
+    } finally {
+      await contents.removeInsertedCSS(key).catch(() => {});
+    }
   }
 
   // Never rejects. A second call while one is running is ignored.
