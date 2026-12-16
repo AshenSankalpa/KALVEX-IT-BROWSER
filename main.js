@@ -8,6 +8,9 @@ const Store = require('electron-store');
 const { createHardwareMirror } = require('./hardware-mirror');
 const { registerPrintScheme, servePrintPages, loadPrintHtml, printOnce } = require('./print-page');
 const { guardNavigation, recoverFromFailures } = require('./window-safety');
+const { measurePrintHeight, rollHeightFor, isSheetPrinter } = require('./print-layout');
+const { createReportPrinter } = require('./report-print');
+const lanPrinter = require('./lan-printer');
 
 const POS_URL = 'https://virelpos.kalvexit.com';
 
@@ -778,34 +781,31 @@ ipcMain.handle('close-window', () => {
 // standing rule (see resolvePrinterName's comment below) is that a printer
 // mismatch/failure must fail loudly rather than risk cross-printing a
 // receipt onto whatever printer happens to be set as Windows default.
+const printReport = createReportPrinter({
+  getCashier: async () => {
+    const { matched, available } = await resolvePrinterName(DEFAULT_DEVICE_NAMES.cashier);
+    if (!matched) {
+      showHardwareToast(`${DEFAULT_DEVICE_NAMES.cashier} is not available, so the report did not print.`);
+      console.error(`[Report] cashier printer not found. Available: ${available.join(', ') || '(none detected)'}`);
+    }
+    return matched;
+  },
+  getRollWidth: () => hardwareStore?.get('webSetup')?.record?.devices?.billPrinter?.settings?.paperWidth,
+  notify: (message) => showHardwareToast(message)
+});
+
 ipcMain.on('print-receipt', async (event, options = {}) => {
   // This channel always targets the CASHIER station (it does not read any
   // printer-name field from options) — logged explicitly so this is visible
   // on every call, not just inferred from behavior. The name comes from the
   // shared station mapping, so a saved hardware config applies here too
   // (this is the channel window.print() is routed to).
-  const cashierPrinter = DEFAULT_DEVICE_NAMES.cashier;
-  console.log(`[Electron Print] print-receipt (legacy, cashier station) — deviceName: ${cashierPrinter}`);
-  const isSilent = options.silent !== undefined ? options.silent : true;
-
-  // Same resolve-before-print standard as the two main handlers below — this
-  // just turns a would-be generic native print failure into a clear,
-  // actionable log line before we even try.
-  const { matched, available } = await resolvePrinterName(cashierPrinter);
-  if (!matched) {
-    console.error(`print-receipt: ${cashierPrinter} not found. Available: ${available.join(', ') || '(none detected)'}`);
+  // window.print() is routed here (see the override injected above).
+  if (options?.silent === false) {
+    mainWindow.webContents.print({ silent: false, printBackground: true });
     return;
   }
-
-  mainWindow.webContents.print({
-    silent: isSilent,
-    printBackground: true,
-    deviceName: matched
-  }, (success, failureReason) => {
-    if (!success) {
-      console.error('CashierPrinter print failed (no default-printer fallback):', failureReason);
-    }
-  });
+  await printReport(mainWindow.webContents);
 });
 
 // Shared by the two legacy HTML channels below. Never throws.
@@ -1558,7 +1558,9 @@ async function printReceiptSilentJob(payload, ...args) {
     let printerName = '';
     let paperWidth = '80mm';
     let isLabel = false;
+    // Used for a roll receipt only if its real height cannot be measured.
     let customHeight = 297000;
+    let heightWasGiven = false;
 
     if (typeof payload === 'object' && payload !== null) {
       html = payload.html || payload.htmlContent || '';
@@ -1575,7 +1577,10 @@ async function printReceiptSilentJob(payload, ...args) {
       printerName = payload.printerName || payload.targetPrinter || payload.printer || payload.name || payload.device || DEFAULT_DEVICE_NAMES.cashier;
       paperWidth = payload.paperWidth || '80mm';
       isLabel = !!payload.isLabel;
-      if (payload.customHeightMicrons) customHeight = payload.customHeightMicrons;
+      if (payload.customHeightMicrons) {
+        customHeight = payload.customHeightMicrons;
+        heightWasGiven = true;
+      }
     } else {
       // A bare string payload (the Hardware Setup Test Print button calls it
       // this way — just the HTML, no printer specified, zero extra args) also
@@ -1629,6 +1634,12 @@ async function printReceiptSilentJob(payload, ...args) {
       customHeight = (payload && payload.labelHeightMicrons) || 30000;
     }
 
+    // A4 is honoured on a sheet printer. Aimed at a receipt printer it keeps the
+    // roll layout, which is readable; a real A4 page there would be cut off.
+    const isSheet = paperWidth === 'A4' && !isLabel && await isSheetPrinter(printerName);
+    const sheetName = isSheet && /size\s*:\s*A5/i.test(html) ? 'A5' : 'A4';
+    if (isSheet) widthMicrons = sheetName === 'A5' ? 148000 : 210000;
+
     const printableWidthMm = widthMicrons / 1000;
 
     // Explicit narrow viewport matching the printable head — without this,
@@ -1650,7 +1661,8 @@ async function printReceiptSilentJob(payload, ...args) {
     printWin = new BrowserWindow({
       show: false,
       width: targetWidthPx,
-      height: 1200,
+      // Short, so the document's height is never padded out to the window's.
+      height: 100,
       useContentSize: true,
       webPreferences: {
         nodeIntegration: false,
@@ -1676,51 +1688,62 @@ async function printReceiptSilentJob(payload, ...args) {
     // table-layout:fixed is kept — it stops a table growing past its column
     // hints to fit long cell content (e.g. an AMOUNT column), which is a
     // separate problem from overall page scale/centering.
-    await printWin.webContents.insertCSS(`
-      @page {
-        margin: 0 !important;
-        size: ${isLabel ? `${paperWidth} auto` : 'auto'} !important;
-      }
-      ${isLabel ? '' : `
-      html {
-        transform: scale(0.97) !important;
-        transform-origin: top center !important;
-        width: 100% !important;
-      }
-      `}
-      body {
-        margin: 0 !important;
-        padding: 0 !important;
-        box-sizing: border-box !important;
-      }
-      table {
-        width: 100% !important;
-        table-layout: fixed !important;
-      }
-    `);
+    if (isSheet) {
+      // The document's own margins and layout stand; none of the roll fixes apply.
+      await printWin.webContents.insertCSS('@page { margin: 0 !important; }');
+    } else {
+      await printWin.webContents.insertCSS(`
+        @page {
+          margin: 0 !important;
+          size: ${isLabel ? `${paperWidth} auto` : 'auto'} !important;
+        }
+        ${isLabel ? '' : `
+        html {
+          transform: scale(0.97) !important;
+          transform-origin: top center !important;
+          width: 100% !important;
+        }
+        `}
+        body {
+          margin: 0 !important;
+          padding: 0 !important;
+          box-sizing: border-box !important;
+        }
+        table {
+          width: 100% !important;
+          table-layout: fixed !important;
+        }
+      `);
 
-    // Belt-and-braces: some receipt payloads hardcode inline pixel widths
-    // (style="width:300px") or centering (margin:auto) that a stylesheet rule
-    // can only beat with !important, and deeply-nested wrappers can sit past
-    // the insertCSS selectors above. Force every element's inline style
-    // directly, using setProperty(...,'important') — a plain assignment like
-    // el.style.width = '92%' would lose to the !important CSS rules above.
-    // EXCLUDES <html> itself: max-width clamps width regardless of !important
-    // on either side (it's not a cascade conflict, it's how the box model
-    // resolves the two together), so forcing max-width:100% on <html> would
-    // silently cancel the deliberate width:100% rule above.
-    await printWin.webContents.executeJavaScript(`
-      (() => {
-        document.querySelectorAll('*').forEach((el) => {
-          if (el.style && el !== document.documentElement) {
-            el.style.setProperty('max-width', '100%', 'important');
-            el.style.setProperty('box-sizing', 'border-box', 'important');
-            if (el.style.marginLeft === 'auto') el.style.marginLeft = '0px';
-            if (el.style.marginRight === 'auto') el.style.marginRight = '0px';
-          }
-        });
-      })();
-    `);
+      // Belt-and-braces: some receipt payloads hardcode inline pixel widths
+      // (style="width:300px") or centering (margin:auto) that a stylesheet rule
+      // can only beat with !important, and deeply-nested wrappers can sit past
+      // the insertCSS selectors above. Force every element's inline style
+      // directly, using setProperty(...,'important') — a plain assignment like
+      // el.style.width = '92%' would lose to the !important CSS rules above.
+      // EXCLUDES <html> itself: max-width clamps width regardless of !important
+      // on either side (it's not a cascade conflict, it's how the box model
+      // resolves the two together), so forcing max-width:100% on <html> would
+      // silently cancel the deliberate width:100% rule above.
+      await printWin.webContents.executeJavaScript(`
+        (() => {
+          document.querySelectorAll('*').forEach((el) => {
+            if (el.style && el !== document.documentElement) {
+              el.style.setProperty('max-width', '100%', 'important');
+              el.style.setProperty('box-sizing', 'border-box', 'important');
+              if (el.style.marginLeft === 'auto') el.style.marginLeft = '0px';
+              if (el.style.marginRight === 'auto') el.style.marginRight = '0px';
+            }
+          });
+        })();
+      `);
+    }
+
+    // One page as long as the receipt, so it is cut once, after the feed space.
+    if (!isSheet && !isLabel && !heightWasGiven) {
+      const size = await measurePrintHeight(printWin.webContents);
+      if (size) customHeight = await rollHeightFor(printWin.webContents, widthMicrons, size);
+    }
 
     // NOTE: on a printerName mismatch this resolves { success: false } and does
     // NOT retry against the OS default printer — a wrong/typo'd deviceName must
@@ -1760,7 +1783,7 @@ async function printReceiptSilentJob(payload, ...args) {
     // not the intended 10%.
     const first = await printOnce(printWin, {
       ...baseOptions,
-      pageSize: { width: widthMicrons, height: customHeight },
+      pageSize: isSheet ? sheetName : { width: widthMicrons, height: customHeight },
       scaleFactor: 100
     });
 
@@ -1892,6 +1915,25 @@ function confirmAndResetHardware() {
 }
 
 ipcMain.handle('reset-hardware-config', () => confirmAndResetHardware());
+
+// Network printers. Only the POS page itself may ask.
+function fromPosPage(event) {
+  try {
+    return new URL(event.senderFrame.url).origin === new URL(POS_URL).origin;
+  } catch (err) {
+    return false;
+  }
+}
+
+ipcMain.handle('probe-lan-printer', (event, { host, port } = {}) => (
+  fromPosPage(event) ? lanPrinter.probe(host, port) : { success: false, message: 'Not allowed.' }
+));
+
+ipcMain.handle('print-raw-lan', async (event, { host, port, base64Data } = {}) => {
+  if (!fromPosPage(event)) return { success: false, error: 'Not allowed.' };
+  const result = await lanPrinter.sendRaw(host, port, Buffer.from(String(base64Data || ''), 'base64'));
+  return { success: result.success, message: result.message, error: result.success ? undefined : result.message };
+});
 
 app.whenReady().then(() => {
   if (!isPrimaryInstance) return;
