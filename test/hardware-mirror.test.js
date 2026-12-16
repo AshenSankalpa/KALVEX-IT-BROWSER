@@ -53,3 +53,11 @@ test('corrupt page data does not throw or destroy the file copy', () => {
   assert.deepStrictEqual(result.stored.record, first.stored.record);
   assert.ok(result.writes[SAVED_KEY]);
 });
+
+test('the A4 printer card is kept like the other printers', () => {
+  const a4Printer = { connectionType: 'QZ', qzPrinterName: 'A4Printer' };
+  const saved = JSON.stringify({ version: 1, savedAt: '2026-01-01T00:00:00.000Z', devices: { a4Printer } });
+  const { stored, writes } = reconcile(undefined, { saved, assignments: null, live: null });
+  assert.deepStrictEqual(stored.record.devices.a4Printer, a4Printer);
+  assert.deepStrictEqual(writes, {});
+});

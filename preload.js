@@ -132,19 +132,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   probeLanPrinter: (host, port) => ipcRenderer.invoke('probe-lan-printer', { host, port }),
   printRawLan: (base64Data, host, port) => ipcRenderer.invoke('print-raw-lan', { host, port, base64Data }),
 
-  // --- A4 printer (the Windows printer named "A4printer") ---
-  // getA4Printer() -> { success, configured, printers: [{ name, isDefault,
-  //   isA4Printer, isReceiptPrinter }] }
-  // setA4Printer(name) asks at the terminal, then renames that Windows printer
-  //   -> { success, name, oldName } or { success: false, code, error }. Codes:
-  //   BAD_NAME, NOT_FOUND, NAME_IN_USE, RECEIPT_PRINTER, NOT_SHEET, CANCELLED,
-  //   PERMISSION, BUSY, NOT_ALLOWED, FAILED.
-  getA4Printer: () => ipcRenderer.invoke('a4-printer-status'),
-  setA4Printer: (printerName) => {
+  // --- A4 reports: print the page on screen to the named A4 printer ---
+  // printPageToPrinter(name, landscape) -> { success, error }. An 80mm report
+  // still goes to the cashier printer. success: false means nothing was sent,
+  // so the page may open its print dialog. A4 documents need no extra call:
+  // printReceiptSilent(html, name, 'A4').
+  printPageToPrinter: (printerName, landscape) => {
     if (typeof printerName !== 'string' || !printerName.trim() || printerName.length > 220) {
-      return Promise.resolve({ success: false, code: 'BAD_NAME', error: 'Choose a printer from the list.' });
+      return Promise.resolve({ success: false, error: 'No printer named.' });
     }
-    return ipcRenderer.invoke('a4-printer-rename', { printerName });
+    return ipcRenderer.invoke('print-page-to-printer', { printerName, landscape: !!landscape });
   },
 
   // --- "Remember password": username and password only, never the PIN ---

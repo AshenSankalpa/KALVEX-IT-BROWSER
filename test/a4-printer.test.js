@@ -1,81 +1,35 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { createA4Printer, renameError, validPrinterName } = require('../a4-printer');
+const { A4_NAME, createA4Target } = require('../a4-printer');
 
-// A pretend Windows: renaming changes the list, as the real one would.
-function fakeSystem(overrides = {}) {
-  const system = {
-    names: ['CashierPrinter', 'KitchenPrinter', 'Office Laser', 'Thermal Spare'],
-    renames: [],
-    forgotten: [],
-    agree: true,
-    answer: 'OK'
-  };
-  system.printer = createA4Printer({
-    listPrinters: async () => system.names.map((name) => ({ name, isDefault: false })),
+function resolver(names, chosen) {
+  return createA4Target({
+    listPrinters: async () => names.map((name) => ({ name })),
     receiptPrinters: () => ['CashierPrinter', 'KitchenPrinter'],
-    isSheetPrinter: async (name) => name === 'Office Laser',
-    forgetPrinter: (name) => system.forgotten.push(name),
-    confirm: async () => system.agree,
-    rename: async (from, to) => {
-      system.renames.push([from, to]);
-      if (system.answer === 'OK') system.names = system.names.map((n) => (n === from ? to : n));
-      return system.answer;
-    },
-    ...overrides
+    chosenPrinter: () => chosen,
+    isSheetPrinter: async (name) => name === 'Office Laser'
   });
-  return system;
 }
 
-test('renames a sheet printer to A4printer and then routes to it', async () => {
-  const system = fakeSystem();
-  assert.strictEqual(await system.printer.target(), null);
-  assert.deepStrictEqual(await system.printer.rename('office laser'), { success: true, name: 'A4printer', oldName: 'Office Laser' });
-  assert.deepStrictEqual(system.renames, [['Office Laser', 'A4printer']]);
-  assert.strictEqual(await system.printer.target(), 'A4printer');
-  assert.deepStrictEqual(system.forgotten, ['Office Laser', 'A4printer']);
-  const status = await system.printer.status();
-  assert.strictEqual(status.configured, true);
-  assert.deepStrictEqual(status.printers.filter((p) => p.isA4Printer).map((p) => p.name), ['A4printer']);
-  assert.strictEqual((await system.printer.rename('A4printer')).unchanged, true);
+const ALL = ['CashierPrinter', 'KitchenPrinter', 'a4printer', 'Office Laser', 'Back Office', 'Thermal Spare'];
+
+test('A4 documents go to A4Printer, whatever case Windows has it in', async () => {
+  assert.strictEqual(A4_NAME, 'A4Printer');
+  const resolve = resolver(ALL);
+  for (const asked of ['A4Printer', 'CashierPrinter', 'Thermal Spare', 'Gone', '', undefined]) {
+    assert.deepStrictEqual(await resolve(asked), { name: 'a4printer', missing: false }, String(asked));
+  }
 });
 
-test('refuses anything that should not be renamed, without touching Windows', async () => {
-  const system = fakeSystem();
-  const code = async (name) => (await system.printer.rename(name)).code;
-  assert.strictEqual(await code(''), 'BAD_NAME');
-  assert.strictEqual(await code(undefined), 'BAD_NAME');
-  assert.strictEqual(await code('a\nb'), 'BAD_NAME');
-  assert.strictEqual(await code('Nope'), 'NOT_FOUND');
-  assert.strictEqual(await code('CashierPrinter'), 'RECEIPT_PRINTER');
-  assert.strictEqual(await code('Thermal Spare'), 'NOT_SHEET');
-  system.agree = false;
-  assert.strictEqual(await code('Office Laser'), 'CANCELLED');
-  system.names.push('A4PRINTER');
-  assert.strictEqual(await code('Office Laser'), 'NAME_IN_USE');
-  assert.deepStrictEqual(system.renames, []);
+test('a sheet printer or the one chosen on the page is honoured', async () => {
+  assert.strictEqual((await resolver(ALL)('office laser')).name, 'Office Laser');
+  assert.strictEqual((await resolver(ALL, 'Back Office')('Back Office')).name, 'Back Office');
 });
 
-test('reports what Windows said when the rename fails', async () => {
-  const system = fakeSystem();
-  system.answer = 'ERR|HRESULT 0x80070005,Rename-Printer|PermissionDenied|Access is denied.';
-  const denied = await system.printer.rename('Office Laser');
-  assert.strictEqual(denied.code, 'PERMISSION');
-  assert.match(denied.error, /administrator/);
-  assert.strictEqual(renameError('ERR|HRESULT 0x8007070a,Rename-Printer|x|y', 'p').code, 'NAME_IN_USE');
-  assert.strictEqual(renameError('ERR|HRESULT 0x80070709,Rename-Printer|x|y', 'p').code, 'NOT_FOUND');
-  assert.match(renameError('ERR|Other|NotSpecified|Spooler is stopped', 'p').error, /Spooler is stopped/);
-});
-
-test('one rename at a time', async () => {
-  const system = fakeSystem();
-  const [first, second] = await Promise.all([system.printer.rename('Office Laser'), system.printer.rename('Office Laser')]);
-  assert.strictEqual(first.success, true);
-  assert.strictEqual(second.code, 'BUSY');
-});
-
-test('printer names are checked', () => {
-  assert.ok(validPrinterName('EPSON L3250 Series'));
-  assert.ok(!validPrinterName('x'.repeat(221)));
-  assert.ok(!validPrinterName({}));
+test('without A4Printer the earlier behaviour applies', async () => {
+  const resolve = resolver(['CashierPrinter', 'Office Laser']);
+  assert.deepStrictEqual(await resolve('CashierPrinter'), { name: null, missing: false });
+  assert.deepStrictEqual(await resolve(undefined), { name: null, missing: false });
+  assert.deepStrictEqual(await resolve('A4Printer'), { name: null, missing: true });
+  assert.deepStrictEqual(await resolver(['CashierPrinter'], 'Back Office')('Back Office'), { name: null, missing: true });
 });

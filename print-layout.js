@@ -121,9 +121,4 @@ async function isSheetPrinter(printerName, read = readPaperSize) {
   return sheet;
 }
 
-// After a printer is renamed, what was learnt under its name no longer holds.
-function forgetPrinter(printerName) {
-  sheetAnswers.delete(printerName);
-}
-
-module.exports = { measurePrintHeight, rollPageHeight, fitOnOnePage, rollHeightFor, isSheetPrinter, forgetPrinter };
+module.exports = { measurePrintHeight, rollPageHeight, fitOnOnePage, rollHeightFor, isSheetPrinter };
