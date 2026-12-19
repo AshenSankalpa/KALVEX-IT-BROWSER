@@ -9,6 +9,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const { execFile } = require('child_process');
 const { EventEmitter } = require('events');
 const { registerPrintScheme, servePrintPages } = require('../print-page');
 const { guardNavigation, recoverFromFailures } = require('../window-safety');
@@ -25,12 +26,54 @@ async function until(check, what, ms = 10000) {
 
 let failDisplayOnce = false;
 
+const handle = (win) => String(win.getNativeWindowHandle().readBigUInt64LE());
+
+// A real Windows touch or click on the middle of `target`, then a real key
+// press. input.ps1 does neither unless the expected windows are really there.
+function osInput(args) {
+  const script = path.join(__dirname, 'input.ps1');
+  return new Promise((resolve, reject) => {
+    execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...args],
+      (error, stdout, stderr) => (error ? reject(new Error(stderr || error.message)) : resolve(stdout.trim())));
+  });
+}
+
+async function tapTest(main, child, page) {
+  await page(main, "document.querySelector('input').focus(); true");
+  const area = child.getBounds();
+  const point = screen.dipToScreenPoint({ x: area.x + Math.round(area.width / 2), y: area.y + Math.round(area.height / 2) });
+  const mode = () => page(child, 'document.body.dataset.mode');
+  let expected = 'cart';
+  for (const kind of ['touch', 'click']) {
+    const result = await osInput([kind, String(point.x), String(point.y), handle(child)]);
+    if (result !== 'sent') {
+      console.log(`SKIPPED  ${kind}: ${result}`);
+      continue;
+    }
+    expected = expected === 'cart' ? 'qr' : 'cart';
+    await until(async () => (await mode()) === expected, `${kind} switches the view`);
+    await sleep(500);
+    assert.strictEqual(child.isFocused(), false);
+    assert.strictEqual(main.isFocused(), true);
+    assert.strictEqual(await page(main, 'document.activeElement.tagName'), 'INPUT');
+    console.log(`ok  a real ${kind} switches the view to ${expected}; the cashier window keeps focus`);
+  }
+  const typed = await osInput(['key', '0', '0', handle(main)]);
+  if (typed !== 'sent') return console.log(`SKIPPED  key: ${typed}`);
+  await until(async () => (await page(main, "document.querySelector('input').value")) === '7', 'key reaches the cashier');
+  console.log('ok  typing after the taps lands in the cashier window');
+}
+
 async function run() {
   const server = http.createServer((req, res) => {
     const fail = failDisplayOnce && req.url === '/customer-display';
     if (fail) failDisplayOnce = false;
     res.writeHead(fail ? 503 : 200, { 'content-type': 'text/html' });
-    res.end(`<!doctype html><title>${fail ? 'down' : 'pos'}</title><input autofocus>`);
+    // The display page switches between the cart and a QR view when tapped.
+    const body = req.url === '/customer-display'
+      ? `<body data-mode="cart" style="margin:0;height:100vh" onclick="this.dataset.mode = this.dataset.mode === 'cart' ? 'qr' : 'cart'">`
+      : '<input autofocus>';
+    res.end(`<!doctype html><title>${fail ? 'down' : 'pos'}</title>${body}`);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const pos = `http://127.0.0.1:${server.address().port}`;
@@ -92,6 +135,8 @@ async function run() {
   assert.strictEqual(stolen, 0);
   assert.strictEqual(BrowserWindow.getFocusedWindow(), focusedBefore);
   console.log(`ok  second screen: shown full screen without taking focus${focusedBefore ? '' : ' (Windows gave the test no focus to keep)'}`);
+
+  await tapTest(main, child, page);
 
   pretend.displays = [cashierScreen];
   pretend.emit('display-removed');

@@ -1,7 +1,7 @@
 // The window the POS page opens at /customer-display. It goes full screen on
 // whichever screen the cashier window is not on, stays hidden when there is no
-// other screen, and can never take focus, so scanner and keyboard input stay
-// with the cashier. It has no preload. The cart still reaches it through the
+// other screen. It can be tapped but never takes focus, so scanner and keyboard
+// input stay with the cashier. It has no preload. The cart still reaches it through the
 // page's own BroadcastChannel. No Electron imports.
 
 const DISPLAY_PATH = '/customer-display';
@@ -21,6 +21,9 @@ function isDisplayUrl(url, appUrl) {
 function pickDisplay(displays, cashierId) {
   return displays.find((display) => display.id !== cashierId) || null;
 }
+
+// The end of a tap or click.
+const TAP_ENDS = new Set(['mouseUp', 'touchEnd', 'pointerUp', 'gestureTap']);
 
 const sameBounds = (a, b) => ['x', 'y', 'width', 'height'].every((key) => a[key] === b[key]);
 
@@ -60,6 +63,15 @@ function createCustomerDisplay({ screen, appUrl, getMainWindow, protect, notify,
     current.showInactive();
   }
 
+  // The window is not focusable, so a tap should leave focus where it was. If
+  // Windows moved it anyway, hand it back.
+  function restoreFocus() {
+    const main = getMainWindow();
+    if (!main || main.isDestroyed() || main.isMinimized() || main.isFocused()) return;
+    main.focus();
+    main.webContents.focus();
+  }
+
   // Now, and again once Windows has finished rearranging.
   function replace() {
     place();
@@ -80,8 +92,17 @@ function createCustomerDisplay({ screen, appUrl, getMainWindow, protect, notify,
     if (current && current !== win && !current.isDestroyed()) current.destroy();
     current = win;
     told = false;
-    protect(win, new URL(DISPLAY_PATH, appUrl).href);
+    const home = new URL(DISPLAY_PATH, appUrl).href;
+    protect(win, home);
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('input-event', (event, input) => {
+      if (TAP_ENDS.has(input.type)) restoreFocus();
+    });
+    win.on('focus', restoreFocus);
+    // Customers can touch this screen: it stays on the display page.
+    win.webContents.on('did-navigate-in-page', (event, url, isMainFrame) => {
+      if (isMainFrame && !isDisplayUrl(url, appUrl)) win.loadURL(home).catch(() => {});
+    });
 
     const main = getMainWindow();
     const screenEvents = ['display-added', 'display-removed', 'display-metrics-changed'];

@@ -20,7 +20,11 @@ function fakeScreen(displays) {
 function fakeWindow(bounds) {
   const win = Object.assign(new EventEmitter(), {
     bounds, visible: false, full: false, minimized: false, destroyed: false,
-    webContents: { setWindowOpenHandler() {} },
+    webContents: Object.assign(new EventEmitter(), { setWindowOpenHandler() {}, focus: () => { win.pageFocused = true; } }),
+    focused: false, pageFocused: false, loaded: [],
+    isFocused: () => win.focused,
+    focus: () => { win.focused = true; },
+    loadURL: async (url) => { win.loaded.push(url); },
     getBounds: () => win.bounds,
     setBounds: (b) => { win.bounds = { ...b }; },
     isVisible: () => win.visible,
@@ -116,4 +120,40 @@ test('closing the cashier window closes it and drops every listener', () => {
   assert.ok(win.destroyed);
   assert.strictEqual(screen.eventNames().length, 0);
   assert.strictEqual(main.eventNames().length, 0);
+});
+
+test('a tap leaves focus alone, or hands it back to the cashier', () => {
+  const { main, win } = setup([MAIN, screenAt(2, 1920, 0)]);
+  const tap = (type) => win.webContents.emit('input-event', {}, { type });
+
+  main.focused = true;
+  tap('mouseUp');
+  assert.strictEqual(main.pageFocused, false); // nothing to restore
+
+  for (const type of ['mouseUp', 'touchEnd', 'gestureTap']) {
+    main.focused = false;
+    tap(type);
+    assert.ok(main.focused, type);
+  }
+
+  main.focused = false;
+  tap('mouseMove');
+  assert.strictEqual(main.focused, false);
+  win.emit('focus');
+  assert.ok(main.focused && main.pageFocused);
+
+  main.focused = false; // a minimized cashier window is left alone
+  main.minimized = true;
+  tap('mouseUp');
+  assert.strictEqual(main.focused, false);
+});
+
+test('the display is brought back if the page leaves it', () => {
+  const { win } = setup([MAIN]);
+  const go = (url) => win.webContents.emit('did-navigate-in-page', {}, url, true);
+  go(`${POS}/customer-display?qr=1`);
+  go(`${POS}/customer-display#qr`);
+  assert.deepStrictEqual(win.loaded, []);
+  go(`${POS}/login`);
+  assert.deepStrictEqual(win.loaded, [`${POS}/customer-display`]);
 });
