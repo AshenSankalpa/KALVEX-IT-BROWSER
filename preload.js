@@ -1,5 +1,38 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// --- Hardware setup backup (see hardware-mirror.js) ---
+// Reads only the hardware part of the page's session store, so sign-in tokens
+// never leave the page. Storage can be unavailable on error pages, hence try.
+function readHardwareSetup() {
+  let live = null;
+  try {
+    live = JSON.parse(localStorage.getItem('virel-pos-storage')).state.hardware || null;
+  } catch (err) { /* no session store (signed out / expired) */ }
+  return {
+    saved: localStorage.getItem('virel-hardware-config'),
+    assignments: localStorage.getItem('terminal_hardware_config'),
+    live
+  };
+}
+
+function writeHardwareSetup(writes) {
+  for (const [key, value] of Object.entries(writes || {})) localStorage.setItem(key, value);
+}
+
+async function syncHardwareSetup() {
+  try {
+    writeHardwareSetup(await ipcRenderer.invoke('hardware-mirror-sync', readHardwareSetup()));
+  } catch (err) { /* retried on the next tick */ }
+}
+
+try {
+  writeHardwareSetup(ipcRenderer.sendSync('hardware-mirror-load', readHardwareSetup()));
+} catch (err) {
+  console.warn('[Hardware] could not restore the saved setup:', err.message);
+}
+setInterval(syncHardwareSetup, 2000);
+window.addEventListener('pagehide', syncHardwareSetup);
+
 contextBridge.exposeInMainWorld('electronAPI', {
   // --- Legacy handlers (kept for backward compatibility with existing POS code) ---
   printReceipt: (options) => ipcRenderer.send('print-receipt', options),
@@ -63,6 +96,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getHardwareConfig: () => ipcRenderer.invoke('get-hardware-config'),
   saveHardwareConfig: (config) => ipcRenderer.invoke('save-hardware-config', config),
   checkHardware: () => ipcRenderer.invoke('check-hardware'),
+  // Forgets ALL hardware setup on this terminal, after a native confirmation
+  // (same as Ctrl+Shift+H), then reloads. Returns { success, cancelled?, error? }.
+  resetHardwareConfig: () => ipcRenderer.invoke('reset-hardware-config'),
 
   // --- Quick diagnostic: just the printer names, for startup logging ---
   // Returns: Promise<string[]>
@@ -109,6 +145,38 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Variadic on purpose — see printReceiptSilent: a single named parameter
   // would silently drop a positional printer name.
   printRawSilent: (...args) => ipcRenderer.invoke('print-raw-silent', ...args),
+
+  // --- Network (LAN) receipt printers, raw TCP; local network addresses only ---
+  // probeLanPrinter(host, port) -> { success, message }; sends nothing.
+  // printRawLan(base64, host, port) -> { success, message, error }.
+  probeLanPrinter: (host, port) => ipcRenderer.invoke('probe-lan-printer', { host, port }),
+  printRawLan: (base64Data, host, port) => ipcRenderer.invoke('print-raw-lan', { host, port, base64Data }),
+
+  // --- A4 reports: print the page on screen to the named A4 printer ---
+  // printPageToPrinter(name, landscape) -> { success, error }. An 80mm report
+  // still goes to the cashier printer. success: false means nothing was sent,
+  // so the page may open its print dialog. A4 documents need no extra call:
+  // printReceiptSilent(html, name, 'A4').
+  printPageToPrinter: (printerName, landscape) => {
+    if (typeof printerName !== 'string' || !printerName.trim() || printerName.length > 220) {
+      return Promise.resolve({ success: false, error: 'No printer named.' });
+    }
+    return ipcRenderer.invoke('print-page-to-printer', { printerName, landscape: !!landscape });
+  },
+
+  // --- "Remember password": username and password only, never the PIN ---
+  // Only these two fields are passed on; anything else (a pin) stops here.
+  // getSavedLogin() -> { success, credentials: { username, password } | null }
+  saveLogin: (input) => {
+    const username = input && input.username;
+    const password = input && input.password;
+    if (typeof username !== 'string' || !username || typeof password !== 'string' || !password) {
+      return Promise.resolve({ success: false, error: 'A username and password are both needed.' });
+    }
+    return ipcRenderer.invoke('saved-login-save', { username, password });
+  },
+  getSavedLogin: () => ipcRenderer.invoke('saved-login-load'),
+  clearSavedLogin: () => ipcRenderer.invoke('saved-login-clear'),
 
   // --- Cash drawer kick (no printing, no paper feed) ---
   // payload?: { deviceName?: string, printerName?: string } — defaults to

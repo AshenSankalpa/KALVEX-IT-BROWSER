@@ -1,15 +1,50 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const Store = require('electron-store');
+const { createHardwareMirror } = require('./hardware-mirror');
+const { registerPrintScheme, servePrintPages, loadPrintHtml, printOnce } = require('./print-page');
+const { guardNavigation, recoverFromFailures } = require('./window-safety');
+const { measurePrintHeight, rollHeightFor, isSheetPrinter } = require('./print-layout');
+const { createA4Target } = require('./a4-printer');
+const { createSavedLogin, registerSavedLoginIpc } = require('./saved-login');
+const { createReportPrinter } = require('./report-print');
+const lanPrinter = require('./lan-printer');
+const { createCustomerDisplay } = require('./customer-display');
 
 const POS_URL = 'https://virelpos.kalvexit.com';
 
 let mainWindow;
 let hardwareStartupCheckDone = false;
+
+registerPrintScheme();
+
+// No application menu: Electron's default one carries reload, developer tools,
+// zoom and close shortcuts that a till must not react to.
+Menu.setApplicationMenu(null);
+
+// A second copy would fight over the same storage and printers.
+const isPrimaryInstance = app.requestSingleInstanceLock();
+if (!isPrimaryInstance) app.quit();
+app.on('second-instance', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+});
+
+const customerDisplay = createCustomerDisplay({
+  screen,
+  appUrl: POS_URL,
+  getMainWindow: () => mainWindow,
+  protect: (win, url) => {
+    guardNavigation(win, url);
+    recoverFromFailures(win, url);
+  },
+  notify: (message) => showHardwareToast(message)
+});
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -27,14 +62,16 @@ function createWindow() {
     }
   });
 
-  mainWindow.loadURL(POS_URL);
+  guardNavigation(mainWindow, POS_URL, { customerDisplay });
+  recoverFromFailures(mainWindow, POS_URL);
+  mainWindow.loadURL(POS_URL).catch((err) => console.error('[Window] first load failed:', err.message));
 
   // Web App එකෙන් window.print() කැඳවූ විටද Cashier Silent Print ක්‍රියාත්මක වීම
   mainWindow.webContents.on('did-finish-load', () => {
     // First load only (this event fires again on every reload/navigation):
     // verify the printers saved in the hardware config are still there. Runs
     // after the page loads so the notification toast has somewhere to render.
-    if (!hardwareStartupCheckDone) {
+    if (!hardwareStartupCheckDone && mainWindow.webContents.getURL().startsWith(POS_URL)) {
       hardwareStartupCheckDone = true;
       runStartupHardwareCheck();
     }
@@ -216,8 +253,9 @@ function createWindow() {
 
   // Keyboard Shortcuts (Window Controls & Navigation)
   mainWindow.webContents.on('before-input-event', (event, input) => {
-    // 1. Escape හෝ F11: Kiosk Mode එකෙන් අයින් වී සාමාන්‍ය Window එකක් වීම (Window Controls පෙනේ)
-    if (input.key === 'Escape' || input.key === 'F11') {
+    // 1. Ctrl + Shift + K: Kiosk Mode එකෙන් අයින් වීම / නැවත ඇතුල් වීම.
+    // Escape and F11 are deliberately left to the POS page (close dialogs, shortcuts).
+    if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'k') {
       const isKiosk = mainWindow.isKiosk();
       mainWindow.setKiosk(!isKiosk);
       event.preventDefault();
@@ -238,6 +276,12 @@ function createWindow() {
     // 4. Ctrl + Shift + P: Windows Native Print Dialog එක බැලීමට
     if (input.control && input.shift && input.key.toLowerCase() === 'p') {
       mainWindow.webContents.print({ silent: false });
+      event.preventDefault();
+    }
+
+    // 5. Ctrl + Shift + H: Reset the saved hardware setup (asks to confirm first)
+    if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'h') {
+      confirmAndResetHardware();
       event.preventDefault();
     }
   });
@@ -715,7 +759,7 @@ async function printRawSilentJob(data, ...rest) {
 
 ipcMain.handle('print-raw-silent', (event, data, ...rest) => printRawSilentJob(data, ...rest));
 
-// Kiosk toggle for touch terminals (same effect as the Escape/F11 shortcut)
+// Kiosk toggle for touch terminals (same effect as the Ctrl+Shift+K shortcut)
 ipcMain.handle('toggle-kiosk', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
   const next = !mainWindow.isKiosk();
@@ -759,35 +803,72 @@ ipcMain.handle('close-window', () => {
 // standing rule (see resolvePrinterName's comment below) is that a printer
 // mismatch/failure must fail loudly rather than risk cross-printing a
 // receipt onto whatever printer happens to be set as Windows default.
+// Printers that do receipt, ticket or label work: A4 pages are not sent to them.
+function receiptPrinterNames() {
+  const names = Object.values(DEFAULT_DEVICE_NAMES);
+  const devices = hardwareStore?.get('webSetup')?.record?.devices || {};
+  for (const key of ['billPrinter', 'kitchenPrinter', 'barPrinter', 'labelPrinter']) {
+    const device = devices[key];
+    if (device?.qzPrinterName && !(key === 'billPrinter' && device.settings?.paperWidth === 'A4')) {
+      names.push(device.qzPrinterName);
+    }
+  }
+  return names.filter((name) => typeof name === 'string');
+}
+
+const resolveA4 = createA4Target({
+  listPrinters: async () => (mainWindow && !mainWindow.isDestroyed()
+    ? mainWindow.webContents.getPrintersAsync()
+    : []),
+  receiptPrinters: receiptPrinterNames,
+  chosenPrinter: () => hardwareStore?.get('webSetup')?.record?.devices?.a4Printer?.qzPrinterName,
+  isSheetPrinter
+});
+
+const printReport = createReportPrinter({
+  getA4Printer: async (requested) => (await resolveA4(requested)).name,
+  getCashier: async () => {
+    const { matched, available } = await resolvePrinterName(DEFAULT_DEVICE_NAMES.cashier);
+    if (!matched) {
+      showHardwareToast(`${DEFAULT_DEVICE_NAMES.cashier} is not available, so the report did not print.`);
+      console.error(`[Report] cashier printer not found. Available: ${available.join(', ') || '(none detected)'}`);
+    }
+    return matched;
+  },
+  getRollWidth: () => hardwareStore?.get('webSetup')?.record?.devices?.billPrinter?.settings?.paperWidth,
+  notify: (message) => showHardwareToast(message)
+});
+
 ipcMain.on('print-receipt', async (event, options = {}) => {
   // This channel always targets the CASHIER station (it does not read any
   // printer-name field from options) — logged explicitly so this is visible
   // on every call, not just inferred from behavior. The name comes from the
   // shared station mapping, so a saved hardware config applies here too
   // (this is the channel window.print() is routed to).
-  const cashierPrinter = DEFAULT_DEVICE_NAMES.cashier;
-  console.log(`[Electron Print] print-receipt (legacy, cashier station) — deviceName: ${cashierPrinter}`);
-  const isSilent = options.silent !== undefined ? options.silent : true;
-
-  // Same resolve-before-print standard as the two main handlers below — this
-  // just turns a would-be generic native print failure into a clear,
-  // actionable log line before we even try.
-  const { matched, available } = await resolvePrinterName(cashierPrinter);
-  if (!matched) {
-    console.error(`print-receipt: ${cashierPrinter} not found. Available: ${available.join(', ') || '(none detected)'}`);
+  // window.print() is routed here (see the override injected above).
+  if (options?.silent === false) {
+    mainWindow.webContents.print({ silent: false, printBackground: true });
     return;
   }
-
-  mainWindow.webContents.print({
-    silent: isSilent,
-    printBackground: true,
-    deviceName: matched
-  }, (success, failureReason) => {
-    if (!success) {
-      console.error('CashierPrinter print failed (no default-printer fallback):', failureReason);
-    }
-  });
+  await printReport(mainWindow.webContents);
 });
+
+// Shared by the two legacy HTML channels below. Never throws.
+async function printHtmlInHiddenWindow(html, deviceName, label) {
+  const workerWindow = new BrowserWindow({
+    show: false,
+    webPreferences: { nodeIntegration: false }
+  });
+  try {
+    await loadPrintHtml(workerWindow, String(html || ''));
+    const result = await printOnce(workerWindow, { silent: true, deviceName });
+    if (!result.success) console.error(`${label} Print Error:`, result.failureReason);
+  } catch (err) {
+    console.error(`${label} Print Error:`, err.message);
+  } finally {
+    if (!workerWindow.isDestroyed()) workerWindow.destroy();
+  }
+}
 
 // 2. KITCHEN KOT AUTO-PRINT
 ipcMain.on('print-kot', async (event, kotHtml) => {
@@ -799,22 +880,7 @@ ipcMain.on('print-kot', async (event, kotHtml) => {
     return;
   }
 
-  let workerWindow = new BrowserWindow({
-    show: false,
-    webPreferences: { nodeIntegration: false }
-  });
-
-  workerWindow.loadURL(`data:text/html;charset=utf-8,${encodeURI(kotHtml)}`);
-
-  workerWindow.webContents.on('did-finish-load', () => {
-    workerWindow.webContents.print({
-      silent: true,
-      deviceName: matched
-    }, (success, errorType) => {
-      if (!success) console.error('Kitchen Print Error:', errorType);
-      workerWindow.close();
-    });
-  });
+  await printHtmlInHiddenWindow(kotHtml, matched, 'Kitchen');
 });
 
 // 3. BARCODE STICKER LABEL AUTO-PRINT
@@ -827,22 +893,7 @@ ipcMain.on('print-barcode', async (event, barcodeHtml) => {
     return;
   }
 
-  let workerWindow = new BrowserWindow({
-    show: false,
-    webPreferences: { nodeIntegration: false }
-  });
-
-  workerWindow.loadURL(`data:text/html;charset=utf-8,${encodeURI(barcodeHtml)}`);
-
-  workerWindow.webContents.on('did-finish-load', () => {
-    workerWindow.webContents.print({
-      silent: true,
-      deviceName: matched
-    }, (success, errorType) => {
-      if (!success) console.error('Barcode Print Error:', errorType);
-      workerWindow.close();
-    });
-  });
+  await printHtmlInHiddenWindow(barcodeHtml, matched, 'Barcode');
 });
 
 // ============================================================
@@ -1430,12 +1481,7 @@ async function printSilentJob({ type, htmlContent, settings = {} } = {}) {
       finish({ success: false, error: 'print-timeout' });
     }, PRINT_TIMEOUT_MS);
 
-    win.webContents.once('did-fail-load', (event, errorCode, errorDescription) => {
-      console.error(`Print job load failed (type: ${type}):`, errorDescription);
-      finish({ success: false, error: errorDescription || `load-failed-${errorCode}` });
-    });
-
-    win.webContents.once('did-finish-load', async () => {
+    const printLoaded = async () => {
       // Reset to 1.0: no hardware result or diagnostic log came back on the
       // 0.85 attempt, and this round switches the shrink mechanism to a CSS
       // transform on <html> instead (see insertCSS below) — same reasoning
@@ -1523,9 +1569,14 @@ async function printSilentJob({ type, htmlContent, settings = {} } = {}) {
           });
         }
       );
-    });
+    };
 
-    win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(fullHtml)}`);
+    loadPrintHtml(win, fullHtml)
+      .then(() => (settled ? null : printLoaded()))
+      .catch((err) => {
+        console.error(`Print job load failed (type: ${type}):`, err.message);
+        finish({ success: false, error: err.message });
+      });
   });
 }
 
@@ -1552,7 +1603,9 @@ async function printReceiptSilentJob(payload, ...args) {
     let printerName = '';
     let paperWidth = '80mm';
     let isLabel = false;
+    // Used for a roll receipt only if its real height cannot be measured.
     let customHeight = 297000;
+    let heightWasGiven = false;
 
     if (typeof payload === 'object' && payload !== null) {
       html = payload.html || payload.htmlContent || '';
@@ -1569,7 +1622,10 @@ async function printReceiptSilentJob(payload, ...args) {
       printerName = payload.printerName || payload.targetPrinter || payload.printer || payload.name || payload.device || DEFAULT_DEVICE_NAMES.cashier;
       paperWidth = payload.paperWidth || '80mm';
       isLabel = !!payload.isLabel;
-      if (payload.customHeightMicrons) customHeight = payload.customHeightMicrons;
+      if (payload.customHeightMicrons) {
+        customHeight = payload.customHeightMicrons;
+        heightWasGiven = true;
+      }
     } else {
       // A bare string payload (the Hardware Setup Test Print button calls it
       // this way — just the HTML, no printer specified, zero extra args) also
@@ -1584,6 +1640,20 @@ async function printReceiptSilentJob(payload, ...args) {
     }
 
     console.log(`[Electron Print] print-receipt-silent — requested deviceName: "${printerName}"`);
+
+    // An A4 document goes to A4Printer (or the sheet printer the page chose).
+    // If the A4 printer was asked for and is gone, it prints on the cashier
+    // printer's roll, as it did before there was an A4 printer.
+    let a4Name = null;
+    if (paperWidth === 'A4' && !isLabel) {
+      const a4 = await resolveA4(printerName);
+      a4Name = a4.name;
+      if (a4Name) printerName = a4Name;
+      else if (a4.missing) {
+        showHardwareToast(`${printerName} is not available, so this printed on ${DEFAULT_DEVICE_NAMES.cashier}.`);
+        printerName = DEFAULT_DEVICE_NAMES.cashier;
+      }
+    }
 
     // Fail fast, before spinning up a headless window, on an unresolvable
     // printer name — see resolvePrinterName's own comment for why this is an
@@ -1623,6 +1693,12 @@ async function printReceiptSilentJob(payload, ...args) {
       customHeight = (payload && payload.labelHeightMicrons) || 30000;
     }
 
+    // A4 is honoured on a sheet printer. Aimed at a receipt printer it keeps the
+    // roll layout, which is readable; a real A4 page there would be cut off.
+    const isSheet = !!a4Name;
+    const sheetName = isSheet && /size\s*:\s*A5/i.test(html) ? 'A5' : 'A4';
+    if (isSheet) widthMicrons = sheetName === 'A5' ? 148000 : 210000;
+
     const printableWidthMm = widthMicrons / 1000;
 
     // Explicit narrow viewport matching the printable head — without this,
@@ -1644,7 +1720,8 @@ async function printReceiptSilentJob(payload, ...args) {
     printWin = new BrowserWindow({
       show: false,
       width: targetWidthPx,
-      height: 1200,
+      // Short, so the document's height is never padded out to the window's.
+      height: 100,
       useContentSize: true,
       webPreferences: {
         nodeIntegration: false,
@@ -1652,7 +1729,7 @@ async function printReceiptSilentJob(payload, ...args) {
       }
     });
 
-    await printWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+    await loadPrintHtml(printWin, html);
     printWin.webContents.setZoomFactor(zoomFactor);
 
     // CSS transform on <html> as the shrink mechanism — hardware-confirmed
@@ -1670,51 +1747,62 @@ async function printReceiptSilentJob(payload, ...args) {
     // table-layout:fixed is kept — it stops a table growing past its column
     // hints to fit long cell content (e.g. an AMOUNT column), which is a
     // separate problem from overall page scale/centering.
-    await printWin.webContents.insertCSS(`
-      @page {
-        margin: 0 !important;
-        size: ${isLabel ? `${paperWidth} auto` : 'auto'} !important;
-      }
-      ${isLabel ? '' : `
-      html {
-        transform: scale(0.97) !important;
-        transform-origin: top center !important;
-        width: 100% !important;
-      }
-      `}
-      body {
-        margin: 0 !important;
-        padding: 0 !important;
-        box-sizing: border-box !important;
-      }
-      table {
-        width: 100% !important;
-        table-layout: fixed !important;
-      }
-    `);
+    if (isSheet) {
+      // The document's own margins and layout stand; none of the roll fixes apply.
+      await printWin.webContents.insertCSS('@page { margin: 0 !important; }');
+    } else {
+      await printWin.webContents.insertCSS(`
+        @page {
+          margin: 0 !important;
+          size: ${isLabel ? `${paperWidth} auto` : 'auto'} !important;
+        }
+        ${isLabel ? '' : `
+        html {
+          transform: scale(0.97) !important;
+          transform-origin: top center !important;
+          width: 100% !important;
+        }
+        `}
+        body {
+          margin: 0 !important;
+          padding: 0 !important;
+          box-sizing: border-box !important;
+        }
+        table {
+          width: 100% !important;
+          table-layout: fixed !important;
+        }
+      `);
 
-    // Belt-and-braces: some receipt payloads hardcode inline pixel widths
-    // (style="width:300px") or centering (margin:auto) that a stylesheet rule
-    // can only beat with !important, and deeply-nested wrappers can sit past
-    // the insertCSS selectors above. Force every element's inline style
-    // directly, using setProperty(...,'important') — a plain assignment like
-    // el.style.width = '92%' would lose to the !important CSS rules above.
-    // EXCLUDES <html> itself: max-width clamps width regardless of !important
-    // on either side (it's not a cascade conflict, it's how the box model
-    // resolves the two together), so forcing max-width:100% on <html> would
-    // silently cancel the deliberate width:100% rule above.
-    await printWin.webContents.executeJavaScript(`
-      (() => {
-        document.querySelectorAll('*').forEach((el) => {
-          if (el.style && el !== document.documentElement) {
-            el.style.setProperty('max-width', '100%', 'important');
-            el.style.setProperty('box-sizing', 'border-box', 'important');
-            if (el.style.marginLeft === 'auto') el.style.marginLeft = '0px';
-            if (el.style.marginRight === 'auto') el.style.marginRight = '0px';
-          }
-        });
-      })();
-    `);
+      // Belt-and-braces: some receipt payloads hardcode inline pixel widths
+      // (style="width:300px") or centering (margin:auto) that a stylesheet rule
+      // can only beat with !important, and deeply-nested wrappers can sit past
+      // the insertCSS selectors above. Force every element's inline style
+      // directly, using setProperty(...,'important') — a plain assignment like
+      // el.style.width = '92%' would lose to the !important CSS rules above.
+      // EXCLUDES <html> itself: max-width clamps width regardless of !important
+      // on either side (it's not a cascade conflict, it's how the box model
+      // resolves the two together), so forcing max-width:100% on <html> would
+      // silently cancel the deliberate width:100% rule above.
+      await printWin.webContents.executeJavaScript(`
+        (() => {
+          document.querySelectorAll('*').forEach((el) => {
+            if (el.style && el !== document.documentElement) {
+              el.style.setProperty('max-width', '100%', 'important');
+              el.style.setProperty('box-sizing', 'border-box', 'important');
+              if (el.style.marginLeft === 'auto') el.style.marginLeft = '0px';
+              if (el.style.marginRight === 'auto') el.style.marginRight = '0px';
+            }
+          });
+        })();
+      `);
+    }
+
+    // One page as long as the receipt, so it is cut once, after the feed space.
+    if (!isSheet && !isLabel && !heightWasGiven) {
+      const size = await measurePrintHeight(printWin.webContents);
+      if (size) customHeight = await rollHeightFor(printWin.webContents, widthMicrons, size);
+    }
 
     // NOTE: on a printerName mismatch this resolves { success: false } and does
     // NOT retry against the OS default printer — a wrong/typo'd deviceName must
@@ -1729,10 +1817,6 @@ async function printReceiptSilentJob(payload, ...args) {
     // size (still on the SAME device) trades exact 72mm/48mm sizing for the job
     // actually printing, rather than failing outright on a driver that can't
     // take a custom size at all.
-    const printOnce = (options) => new Promise((res) => {
-      printWin.webContents.print(options, (success, failureReason) => res({ success, failureReason }));
-    });
-
     const baseOptions = {
       silent: true,
       printBackground: true,
@@ -1756,9 +1840,9 @@ async function printReceiptSilentJob(payload, ...args) {
     // SEPARATE additional scale layered on top of whatever was rendered, so
     // setting both to 90 would compound to 0.9 x 0.9 = 0.81 (a 19% shrink),
     // not the intended 10%.
-    const first = await printOnce({
+    const first = await printOnce(printWin, {
       ...baseOptions,
-      pageSize: { width: widthMicrons, height: customHeight },
+      pageSize: isSheet ? sheetName : { width: widthMicrons, height: customHeight },
       scaleFactor: 100
     });
 
@@ -1766,13 +1850,21 @@ async function printReceiptSilentJob(payload, ...args) {
       return { success: true, error: null };
     }
 
+    // No answer is not a failure: the slip may still print, so never resend it.
+    const unconfirmed = {
+      success: false,
+      error: `${printerName} did not confirm the print. Check the printer before printing again.`
+    };
+    if (first.timedOut) return unconfirmed;
+
     console.error(
       `Printing to ${printerName} with custom pageSize (${widthMicrons}x${customHeight} microns) failed:`,
       first.failureReason,
       '— retrying with the printer driver\'s own default page size (same device, no fallback printer).'
     );
 
-    const second = await printOnce(baseOptions);
+    const second = await printOnce(printWin, baseOptions);
+    if (second.timedOut) return unconfirmed;
 
     if (second.success) {
       console.warn(
@@ -1833,7 +1925,101 @@ ipcMain.handle('print-thermal', async (event, payload, ...args) => {
   return { ...printResult, drawer: drawerResult };
 });
 
+// ============================================================
+// HARDWARE SETUP BACKUP + MANUAL RESET (see hardware-mirror.js)
+// ============================================================
+//
+// Logout and session expiry are handled entirely by the web page; this app
+// keeps a copy of the page's hardware setup outside that session data. Editing
+// stays on the page's Hardware Setup screen. This reset is the only thing in
+// this app that erases the setup.
+const hardwareMirror = createHardwareMirror({ ipcMain, getStore: () => hardwareStore, appUrl: POS_URL });
+let hardwareResetPrompt = null;
+
+async function resetHardwareAfterConfirm() {
+  if (!mainWindow || mainWindow.isDestroyed()) return { success: false, error: 'main window not available' };
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    buttons: ['Cancel', 'Reset hardware setup'],
+    defaultId: 0,
+    cancelId: 0,
+    message: 'Reset the hardware setup on this terminal?',
+    detail: 'All printer and device assignments will be erased and must be set up again. ' +
+      'The POS will reload. Sales and sign-in data are not touched.'
+  });
+  if (response !== 1) return { success: false, cancelled: true };
+
+  try {
+    await hardwareMirror.reset(mainWindow); // throws before anything is erased if offline
+    stopHardwareRecheck();
+    lastAnnouncedSignature = '';
+    hardwareStore?.set({ printers: {}, serialPorts: {}, preferences: {} });
+    applyPrinterMapping();
+    return { success: true };
+  } catch (err) {
+    console.error('[Hardware] reset failed:', err);
+    dialog.showErrorBox('Hardware reset incomplete', `${err.message}
+
+Check the internet connection and try again.`);
+    return { success: false, error: err.message };
+  }
+}
+
+// One prompt at a time, however often the shortcut or the page asks.
+function confirmAndResetHardware() {
+  if (!hardwareResetPrompt) {
+    hardwareResetPrompt = resetHardwareAfterConfirm().finally(() => { hardwareResetPrompt = null; });
+  }
+  return hardwareResetPrompt;
+}
+
+ipcMain.handle('reset-hardware-config', () => confirmAndResetHardware());
+
+// Network printers. Only the POS page itself may ask.
+function fromPosPage(event) {
+  try {
+    return new URL(event.senderFrame.url).origin === new URL(POS_URL).origin;
+  } catch (err) {
+    return false;
+  }
+}
+
+// Page printing and the saved login are for the POS page in the main window only.
+const fromMainPage = (event) => event.sender === mainWindow?.webContents && fromPosPage(event);
+
+let loginStore;
+function getLoginStore() {
+  if (loginStore === undefined) {
+    try {
+      loginStore = new Store({ name: 'terminal-login', clearInvalidConfig: true });
+    } catch (err) {
+      console.error('[Login] could not open the saved-login file:', err.message);
+      loginStore = null;
+    }
+  }
+  return loginStore;
+}
+
+ipcMain.handle('print-page-to-printer', (event, { printerName, landscape } = {}) => (
+  fromMainPage(event)
+    ? printReport.toPrinter(event.sender, String(printerName || ''), landscape)
+    : { success: false, error: 'Not allowed.' }
+));
+registerSavedLoginIpc(ipcMain, createSavedLogin({ safeStorage, getStore: getLoginStore }), fromMainPage);
+
+ipcMain.handle('probe-lan-printer', (event, { host, port } = {}) => (
+  fromPosPage(event) ? lanPrinter.probe(host, port) : { success: false, message: 'Not allowed.' }
+));
+
+ipcMain.handle('print-raw-lan', async (event, { host, port, base64Data } = {}) => {
+  if (!fromPosPage(event)) return { success: false, error: 'Not allowed.' };
+  const result = await lanPrinter.sendRaw(host, port, Buffer.from(String(base64Data || ''), 'base64'));
+  return { success: result.success, message: result.message, error: result.success ? undefined : result.message };
+});
+
 app.whenReady().then(() => {
+  if (!isPrimaryInstance) return;
+  servePrintPages();
   // Saved printer selection must be live before the first print request can
   // arrive; both steps are non-throwing (failures fall back to factory names).
   initHardwareStore();
