@@ -127,7 +127,11 @@ async function run() {
 
   pretend.displays = [cashierScreen, { id: 1002, bounds: real.bounds }];
   pretend.emit('display-added');
-  await until(() => child.isVisible() && child.isFullScreen(), 'shown full screen');
+  await until(() => child.isVisible(), 'shown');
+  // The whole screen, taskbar area included, with no frame around the page.
+  assert.deepStrictEqual(child.getContentBounds(), real.bounds);
+  assert.ok(child.isAlwaysOnTop());
+  assert.ok(!child.isResizable() && !child.isMovable() && !child.isMinimizable());
   await page(main, 'window.cfd.focus(); true');
   await sleep(1000);
   assert.strictEqual(child.isFocusable(), false);
