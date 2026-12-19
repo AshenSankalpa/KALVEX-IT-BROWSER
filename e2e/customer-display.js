@@ -14,6 +14,7 @@ const { EventEmitter } = require('events');
 const { registerPrintScheme, servePrintPages } = require('../print-page');
 const { guardNavigation, recoverFromFailures } = require('../window-safety');
 const { createCustomerDisplay } = require('../customer-display');
+const { registerHardReloadIpc } = require('../hard-reload');
 
 app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'virel-pos-e2e-')));
 registerPrintScheme();
@@ -25,6 +26,7 @@ async function until(check, what, ms = 10000) {
 }
 
 let failDisplayOnce = false;
+const posCacheHeaders = [];
 
 const handle = (win) => String(win.getNativeWindowHandle().readBigUInt64LE());
 
@@ -66,6 +68,7 @@ async function tapTest(main, child, page) {
 
 async function run() {
   const server = http.createServer((req, res) => {
+    if (req.url === '/') posCacheHeaders.push(req.headers['cache-control'] || '');
     const fail = failDisplayOnce && req.url === '/customer-display';
     if (fail) failDisplayOnce = false;
     res.writeHead(fail ? 503 : 200, { 'content-type': 'text/html' });
@@ -141,6 +144,16 @@ async function run() {
   console.log(`ok  second screen: shown full screen without taking focus${focusedBefore ? '' : ' (Windows gave the test no focus to keep)'}`);
 
   await tapTest(main, child, page);
+
+  registerHardReloadIpc(ipcMain, (event) => event.sender === main.webContents);
+  await page(main, "localStorage.setItem('kept', '1'); window.old = true; window.onbeforeunload = () => false; true");
+  await page(main, 'window.electronAPI.hardReload(); true');
+  await until(async () => !main.webContents.isLoading() && (await page(main, 'window.old')) !== true, 'hard reload');
+  assert.strictEqual(posCacheHeaders.at(-1), 'no-cache');
+  assert.strictEqual(await page(main, "localStorage.getItem('kept')"), '1');
+  assert.ok(!child.isDestroyed() && child.isVisible());
+  assert.strictEqual(await page(child, 'window.got'), 'cart', 'the display page was not reloaded');
+  console.log('ok  hard reload: past the cache, despite an unload warning; storage and display kept');
 
   pretend.displays = [cashierScreen];
   pretend.emit('display-removed');

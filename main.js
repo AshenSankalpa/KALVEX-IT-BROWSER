@@ -11,6 +11,7 @@ const { guardNavigation, recoverFromFailures } = require('./window-safety');
 const { measurePrintHeight, rollHeightFor, isSheetPrinter } = require('./print-layout');
 const { createA4Target } = require('./a4-printer');
 const { createSavedLogin, registerSavedLoginIpc } = require('./saved-login');
+const { registerHardReloadIpc } = require('./hard-reload');
 const { createReportPrinter } = require('./report-print');
 const lanPrinter = require('./lan-printer');
 const { createCustomerDisplay } = require('./customer-display');
@@ -2025,6 +2026,7 @@ ipcMain.handle('print-page-to-printer', (event, { printerName, landscape } = {})
     : { success: false, error: 'Not allowed.' }
 ));
 registerSavedLoginIpc(ipcMain, createSavedLogin({ safeStorage, getStore: getLoginStore }), fromMainPage);
+registerHardReloadIpc(ipcMain, fromMainPage);
 
 ipcMain.handle('probe-lan-printer', (event, { host, port } = {}) => (
   fromPosPage(event) ? lanPrinter.probe(host, port) : { success: false, message: 'Not allowed.' }
