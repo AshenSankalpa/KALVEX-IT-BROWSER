@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -13,6 +13,7 @@ const { createA4Target } = require('./a4-printer');
 const { createSavedLogin, registerSavedLoginIpc } = require('./saved-login');
 const { createReportPrinter } = require('./report-print');
 const lanPrinter = require('./lan-printer');
+const { createCustomerDisplay } = require('./customer-display');
 
 const POS_URL = 'https://virelpos.kalvexit.com';
 
@@ -34,6 +35,17 @@ app.on('second-instance', () => {
   mainWindow.focus();
 });
 
+const customerDisplay = createCustomerDisplay({
+  screen,
+  appUrl: POS_URL,
+  getMainWindow: () => mainWindow,
+  protect: (win, url) => {
+    guardNavigation(win, url);
+    recoverFromFailures(win, url);
+  },
+  notify: (message) => showHardwareToast(message)
+});
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -50,7 +62,7 @@ function createWindow() {
     }
   });
 
-  guardNavigation(mainWindow, POS_URL);
+  guardNavigation(mainWindow, POS_URL, { customerDisplay });
   recoverFromFailures(mainWindow, POS_URL);
   mainWindow.loadURL(POS_URL).catch((err) => console.error('[Window] first load failed:', err.message));
 

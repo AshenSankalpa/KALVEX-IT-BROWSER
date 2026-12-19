@@ -31,6 +31,13 @@ Page API: `printPageToPrinter(name, landscape)`, `saveLogin({ username, password
 
 Electron tests: `npm run test:electron`.
 
+## Customer display
+
+- Turn on Settings > Dual Screen Mode on the POS, then press "Customer Display".
+- It opens full screen on the screen the cashier window is not on, and never takes focus from the cashier.
+- With one screen it stays hidden, and appears when a second is connected.
+- For a touch screen, map touch to the right monitor in Windows "Tablet PC Settings".
+
 ## Building a release
 
 Set the version in `package.json`, then build from a short path such as

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test",
-    "test:electron": "electron e2e/terminal-features.js",
+    "test:electron": "electron e2e/terminal-features.js && electron e2e/customer-display.js",
     "build": "electron-builder --win",
     "dist": "electron-builder --win"
   },
