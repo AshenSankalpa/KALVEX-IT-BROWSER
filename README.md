@@ -46,7 +46,11 @@ Set the version in `package.json`, then build from a short path such as
 ```
 npm ci
 npm test
-npm run build -- -c.publish.provider=github -c.publish.owner=AshenSankalpa -c.publish.repo=KALVEX-IT-BROWSER --publish never
+npm run build
 ```
 
 Upload the `.exe`, `.exe.blockmap` and `latest.yml` from `dist/` to the GitHub release.
+
+The build deletes everything else in `dist/`; use `npm run build:debug` to keep it.
+Installed apps look for newer versions there and ask the cashier before downloading
+or restarting.

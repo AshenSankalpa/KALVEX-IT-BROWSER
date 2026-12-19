@@ -7,8 +7,9 @@
     "start": "electron .",
     "test": "node --test",
     "test:electron": "electron e2e/terminal-features.js && electron e2e/customer-display.js",
-    "build": "electron-builder --win",
-    "dist": "electron-builder --win"
+    "build": "electron-builder --win --publish never && node scripts/clean-dist.js",
+    "dist": "npm run build",
+    "build:debug": "electron-builder --win --publish never"
   },
   "build": {
     "appId": "com.kalvexit.virelpos",
@@ -16,7 +17,9 @@
     "files": [
       "**/*",
       "!test",
-      "!e2e"
+      "!e2e",
+      "!scripts/**",
+      "!dist/**"
     ],
     "win": {
       "target": "nsis",
@@ -26,18 +29,26 @@
       "installerIcon": "icon.ico",
       "uninstallerIcon": "icon.ico",
       "uninstallDisplayName": "Virel POS",
-      "artifactName": "Virel-POS-Setup-${version}.exe",
+      "artifactName": "Virel-POS-Setup-${version}.${ext}",
       "oneClick": false,
       "perMachine": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
-    }
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "AshenSankalpa",
+        "repo": "KALVEX-IT-BROWSER"
+      }
+    ]
   },
   "devDependencies": {
     "electron": "^44.1.1",
     "electron-builder": "^26.15.3"
   },
   "dependencies": {
-    "electron-store": "^8.2.0"
+    "electron-store": "^8.2.0",
+    "electron-updater": "^6.8.9"
   }
 }
