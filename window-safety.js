@@ -14,7 +14,7 @@ function parse(url) {
 // The kiosk window carries window.electronAPI (printing, cash drawer), so it
 // only ever shows the POS site. Popups for other sites still open, in an
 // ordinary window without that bridge.
-function guardNavigation(win, appUrl) {
+function guardNavigation(win, appUrl, { customerDisplay } = {}) {
   const origin = new URL(appUrl).origin;
 
   const onNavigate = (event, url) => {
@@ -36,13 +36,21 @@ function guardNavigation(win, appUrl) {
       shell.openExternal(url);
       return { action: 'deny' };
     }
-    // Same site (customer display, blob: receipts) and blank popups.
+    if (customerDisplay?.isDisplayUrl(url)) {
+      return { action: 'allow', overrideBrowserWindowOptions: customerDisplay.windowOptions() };
+    }
+    // Same site (blob: receipts) and blank popups.
     if (target.origin === origin || url === 'about:blank') return { action: 'allow' };
     if (target.protocol === 'https:' || target.protocol === 'http:') {
       return { action: 'allow', overrideBrowserWindowOptions: { webPreferences: { preload: undefined } } };
     }
     return { action: 'deny' };
   });
+  if (customerDisplay) {
+    win.webContents.on('did-create-window', (child, { url }) => {
+      if (customerDisplay.isDisplayUrl(url)) customerDisplay.attach(child);
+    });
+  }
 }
 
 function offlinePage(appUrl) {

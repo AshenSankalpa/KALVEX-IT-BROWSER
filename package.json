@@ -1,12 +1,12 @@
 {
   "name": "virel-pos",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Virel POS Dedicated Desktop Launcher",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "test": "node --test",
-    "test:electron": "electron e2e/terminal-features.js",
+    "test:electron": "electron e2e/terminal-features.js && electron e2e/customer-display.js",
     "build": "electron-builder --win",
     "dist": "electron-builder --win"
   },
