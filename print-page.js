@@ -13,9 +13,10 @@ const PRINT_WAIT_MS = 25000;
 const pages = new Map();
 let nextId = 1;
 
-// Must run before the app is ready.
-function registerPrintScheme() {
-  protocol.registerSchemesAsPrivileged([{ scheme: SCHEME, privileges: { standard: true } }]);
+// Must run before the app is ready. Electron takes this once, so any other
+// scheme the app serves is passed in here.
+function registerPrintScheme(others = []) {
+  protocol.registerSchemesAsPrivileged([{ scheme: SCHEME, privileges: { standard: true } }, ...others]);
 }
 
 // Must run after the app is ready.

@@ -164,6 +164,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return ipcRenderer.invoke('print-page-to-printer', { printerName, landscape: !!landscape });
   },
 
+  // --- Customer display promo media kept on this computer (no internet data) ---
+  // getPromoMedia()    -> { success, media: { url, type, name, size } | null, missing }
+  // pickPromoMedia()   -> the same after choosing a file, or { success: false, canceled | error }
+  // clearPromoMedia()  -> { success }; the page goes back to its own link or upload
+  // url is kalvex-media://promo/<id>, usable as an <img> or <video> source.
+  getPromoMedia: () => ipcRenderer.invoke('promo-media-get'),
+  pickPromoMedia: () => ipcRenderer.invoke('promo-media-pick'),
+  clearPromoMedia: () => ipcRenderer.invoke('promo-media-clear'),
+
   // --- "Remember password": username and password only, never the PIN ---
   // Only these two fields are passed on; anything else (a pin) stops here.
   // getSavedLogin() -> { success, credentials: { username, password } | null }
