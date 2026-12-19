@@ -1,6 +1,6 @@
-// The window the POS page opens at /customer-display. It goes full screen on
-// whichever screen the cashier window is not on, stays hidden when there is no
-// other screen. It can be tapped but never takes focus, so scanner and keyboard
+// The window the POS page opens at /customer-display. It fills, without a frame,
+// the screen the cashier window is not on, stays hidden when there is no other
+// screen. It can be tapped but never takes focus, so scanner and keyboard
 // input stay with the cashier. It has no preload. The cart still reaches it through the
 // page's own BroadcastChannel. No Electron imports.
 
@@ -56,11 +56,13 @@ function createCustomerDisplay({ screen, appUrl, getMainWindow, protect, notify,
     }
     told = false;
     if (current.isVisible() && sameBounds(current.getBounds(), target.bounds)) return;
-    // Full screen belongs to one screen, so leave it before moving.
-    if (current.isFullScreen()) current.setFullScreen(false);
+    // The screen's whole bounds, not its work area: that covers the taskbar.
+    // Set twice, as the first move between screens can use the old scaling.
     current.setBounds(target.bounds);
-    current.setFullScreen(true);
+    current.setBounds(target.bounds);
     current.showInactive();
+    // A window that never takes focus must be told to stay above the taskbar.
+    current.setAlwaysOnTop(true, 'screen-saver');
   }
 
   // The window is not focusable, so a tap should leave focus where it was. If
@@ -82,6 +84,12 @@ function createCustomerDisplay({ screen, appUrl, getMainWindow, protect, notify,
   const windowOptions = () => ({
     show: false,
     frame: false,
+    thickFrame: false, // no resize border: with one, a fixed window overshoots the screen
+    autoHideMenuBar: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
     focusable: false,
     skipTaskbar: true,
     backgroundColor: '#0a0b0f',

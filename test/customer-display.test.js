@@ -19,7 +19,7 @@ function fakeScreen(displays) {
 // Has no focus() or show(): calling either would throw.
 function fakeWindow(bounds) {
   const win = Object.assign(new EventEmitter(), {
-    bounds, visible: false, full: false, minimized: false, destroyed: false,
+    bounds, visible: false, minimized: false, destroyed: false,
     webContents: Object.assign(new EventEmitter(), { setWindowOpenHandler() {}, focus: () => { win.pageFocused = true; } }),
     focused: false, pageFocused: false, loaded: [],
     isFocused: () => win.focused,
@@ -28,9 +28,8 @@ function fakeWindow(bounds) {
     getBounds: () => win.bounds,
     setBounds: (b) => { win.bounds = { ...b }; },
     isVisible: () => win.visible,
-    isFullScreen: () => win.full,
-    setFullScreen: (on) => { win.full = on; },
     showInactive: () => { win.visible = true; },
+    setAlwaysOnTop: (on, level) => { win.onTop = on && level; },
     hide: () => { win.visible = false; },
     isMinimized: () => win.minimized,
     isDestroyed: () => win.destroyed,
@@ -68,6 +67,9 @@ test('the window cannot take focus, has no preload, and recovers to its own page
   const options = display.windowOptions();
   assert.strictEqual(options.focusable, false);
   assert.strictEqual(options.frame, false);
+  assert.strictEqual(options.thickFrame, false);
+  for (const key of ['resizable', 'movable', 'minimizable', 'maximizable']) assert.strictEqual(options[key], false, key);
+  assert.strictEqual(options.autoHideMenuBar, true);
   assert.strictEqual(options.show, false);
   assert.strictEqual(options.webPreferences.preload, undefined);
   assert.deepStrictEqual(protectedUrls, [`${POS}/customer-display`]);
@@ -84,7 +86,8 @@ test('it goes to the screen without the cashier window, on any side', () => {
   for (const other of [screenAt(2, 1920, 0), screenAt(2, -1920, 0), screenAt(2, 0, -1080)]) {
     const { win, messages } = setup([MAIN, other]);
     assert.deepStrictEqual(win.bounds, other.bounds);
-    assert.ok(win.visible && win.full);
+    assert.ok(win.visible);
+    assert.strictEqual(win.onTop, 'screen-saver'); // above the taskbar
     assert.deepStrictEqual(messages, []);
   }
   assert.strictEqual(pickDisplay([MAIN, screenAt(2, 1920, 0)], 2).id, 1);
