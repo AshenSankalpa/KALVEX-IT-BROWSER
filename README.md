@@ -38,6 +38,20 @@ Electron tests: `npm run test:electron`.
 - With one screen it stays hidden, and appears when a second is connected.
 - For a touch screen, map touch to the right monitor in Windows "Tablet PC Settings".
 
+## Promo media from this computer
+
+The POS page can have a PNG, JPG, WEBP, MP4 or WebM file picked from this
+computer, played on the customer display without using internet data. The file
+is not copied: keep it where it is.
+
+| Page API | Returns |
+|---|---|
+| `getPromoMedia()` | `{ success, media: { url, type, name, size } or null, missing }` |
+| `pickPromoMedia()` | the same, or `{ success: false, canceled: true }` / `{ success: false, error }` |
+| `clearPromoMedia()` | `{ success }` |
+
+`url` is `kalvex-media://promo/<id>`. It answers 404 if the file is gone.
+
 ## Building a release
 
 Set the version in `package.json`, then build from a short path such as

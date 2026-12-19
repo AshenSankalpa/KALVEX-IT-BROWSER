@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage, screen, protocol } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -14,13 +14,14 @@ const { createSavedLogin, registerSavedLoginIpc } = require('./saved-login');
 const { createReportPrinter } = require('./report-print');
 const lanPrinter = require('./lan-printer');
 const { createCustomerDisplay } = require('./customer-display');
+const { SCHEME: MEDIA_SCHEME, MEDIA_PRIVILEGES, createPromoMedia, registerPromoMediaIpc } = require('./promo-media');
 
 const POS_URL = 'https://virelpos.kalvexit.com';
 
 let mainWindow;
 let hardwareStartupCheckDone = false;
 
-registerPrintScheme();
+registerPrintScheme([MEDIA_PRIVILEGES]);
 
 // No application menu: Electron's default one carries reload, developer tools,
 // zoom and close shortcuts that a till must not react to.
@@ -2000,6 +2001,24 @@ function getLoginStore() {
   return loginStore;
 }
 
+let mediaStore = null;
+const promoMedia = createPromoMedia({
+  getStore: () => {
+    if (!mediaStore) mediaStore = new Store({ name: 'terminal-media', clearInvalidConfig: true });
+    return mediaStore;
+  }
+});
+registerPromoMediaIpc(ipcMain, promoMedia, {
+  allowed: fromMainPage,
+  pickFile: async (extensions) => {
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: 'Choose the customer display picture or video',
+      properties: ['openFile'],
+      filters: [{ name: 'Pictures and videos', extensions }]
+    });
+    return picked.canceled ? null : picked.filePaths[0];
+  }
+});
 ipcMain.handle('print-page-to-printer', (event, { printerName, landscape } = {}) => (
   fromMainPage(event)
     ? printReport.toPrinter(event.sender, String(printerName || ''), landscape)
@@ -2020,6 +2039,7 @@ ipcMain.handle('print-raw-lan', async (event, { host, port, base64Data } = {}) =
 app.whenReady().then(() => {
   if (!isPrimaryInstance) return;
   servePrintPages();
+  protocol.handle(MEDIA_SCHEME, promoMedia.serve);
   // Saved printer selection must be live before the first print request can
   // arrive; both steps are non-throwing (failures fall back to factory names).
   initHardwareStore();
