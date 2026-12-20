@@ -8,7 +8,7 @@ const Store = require('electron-store');
 const { createHardwareMirror } = require('./hardware-mirror');
 const { registerPrintScheme, servePrintPages, loadPrintHtml, printOnce } = require('./print-page');
 const { guardNavigation, recoverFromFailures } = require('./window-safety');
-const { measurePrintHeight, rollHeightFor, isSheetPrinter } = require('./print-layout');
+const { ROLL_SHRINK_CSS, measurePrintHeight, rollHeightFor, isSheetPrinter } = require('./print-layout');
 const { createA4Target } = require('./a4-printer');
 const { createSavedLogin, registerSavedLoginIpc } = require('./saved-login');
 const { registerHardReloadIpc } = require('./hard-reload');
@@ -1734,18 +1734,8 @@ async function printReceiptSilentJob(payload, ...args) {
     await loadPrintHtml(printWin, html);
     printWin.webContents.setZoomFactor(zoomFactor);
 
-    // CSS transform on <html> as the shrink mechanism — hardware-confirmed
-    // this works. transform-origin switched from "top left" to "top center":
-    // scaling from a corner always pushes ALL the freed-up blank space to one
-    // side (asymmetric margins, by definition); scaling from the center
-    // distributes it evenly on both sides, which is the correct tool for a
-    // "balanced margins" goal regardless of which side was previously larger.
-    // Also dropped the width:105.3% pre-widening (was compensating for the
-    // corner-anchored scale eating into the page's own footprint) in favor
-    // of a gentler 0.97 scale alone — if right-edge clipping reappears, this
-    // combination (no pre-widening + a milder scale) is the first thing to
-    // revisit, since the widening was giving fixed-pixel content extra
-    // layout room independent of the final visual scale.
+    // A 0.97 shrink, centred for even side margins (see ROLL_SHRINK_CSS). If
+    // right-edge clipping reappears, the scale is the first thing to revisit.
     // table-layout:fixed is kept — it stops a table growing past its column
     // hints to fit long cell content (e.g. an AMOUNT column), which is a
     // separate problem from overall page scale/centering.
@@ -1758,13 +1748,7 @@ async function printReceiptSilentJob(payload, ...args) {
           margin: 0 !important;
           size: ${isLabel ? `${paperWidth} auto` : 'auto'} !important;
         }
-        ${isLabel ? '' : `
-        html {
-          transform: scale(0.97) !important;
-          transform-origin: top center !important;
-          width: 100% !important;
-        }
-        `}
+        ${isLabel ? '' : ROLL_SHRINK_CSS}
         body {
           margin: 0 !important;
           padding: 0 !important;
@@ -1803,7 +1787,7 @@ async function printReceiptSilentJob(payload, ...args) {
     // One page as long as the receipt, so it is cut once, after the feed space.
     if (!isSheet && !isLabel && !heightWasGiven) {
       const size = await measurePrintHeight(printWin.webContents);
-      if (size) customHeight = await rollHeightFor(printWin.webContents, widthMicrons, size);
+      customHeight = (await rollHeightFor(printWin.webContents, widthMicrons, size)) ?? customHeight;
     }
 
     // NOTE: on a printerName mismatch this resolves { success: false } and does
