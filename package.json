@@ -1,6 +1,6 @@
 {
   "name": "virel-pos",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "description": "Virel POS Dedicated Desktop Launcher",
   "main": "main.js",
   "scripts": {
