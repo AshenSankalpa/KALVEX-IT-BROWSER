@@ -144,7 +144,10 @@ async function fitOnOnePage(contents, width, height, waitMs = 10000) {
 async function rollHeightFor(contents, width, size) {
   const estimate = size ? rollPageHeight({ px: size.px, hasFeed: true }) : UNMEASURED_HEIGHT;
   const fitted = await fitOnOnePage(contents, width, estimate);
-  if (fitted === null && !size) return null;
+  if (fitted === null && !size) {
+    console.warn(`[Print] receipt height unknown (measurement and trial renders failed); using the ${UNMEASURED_HEIGHT / 1000} mm fallback`);
+    return null;
+  }
   const extra = size?.hasFeed ? 0 : CUT_FEED_MICRONS;
   const page = fitted === null
     ? rollPageHeight({ px: size.px, hasFeed: true, scale: 1.1 })

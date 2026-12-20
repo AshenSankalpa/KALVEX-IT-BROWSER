@@ -67,12 +67,17 @@ test('a ticket without its own feed space keeps room for the cutter', async () =
   assert.strictEqual(without - withFeed, 15000);
 });
 
-test('a receipt that could not be measured is still sized by trial renders', async () => {
+test('a receipt that could not be measured is still sized by trial renders', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const fellBack = () => warn.mock.calls.filter((call) => /297 mm fallback/.test(call.arguments[0])).length;
   const page = await rollHeightFor(printer(500000), 72000, null);
   assert.ok(page >= 500000 && page <= 518000, String(page));
   const broken = { printToPDF: async () => { throw new Error('no renderer'); } };
+  assert.strictEqual(fellBack(), 0);
   assert.strictEqual(await rollHeightFor(broken, 72000, null), null);
+  assert.strictEqual(fellBack(), 1);
   assert.ok(await rollHeightFor(broken, 72000, { px: 1890, hasFeed: true }) >= 500000);
+  assert.strictEqual(fellBack(), 1, 'a measured receipt does not use the fallback');
 });
 
 test('measuring hides the scrollbar, then puts the page back', async () => {
