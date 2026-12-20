@@ -100,6 +100,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // (same as Ctrl+Shift+H), then reloads. Returns { success, cancelled?, error? }.
   resetHardwareConfig: () => ipcRenderer.invoke('reset-hardware-config'),
 
+  // Reloads the cashier window past the HTTP cache (header Hard Refresh button).
+  // Stored data and the customer display are untouched.
+  hardReload: () => ipcRenderer.invoke('hard-reload'),
+
   // --- Quick diagnostic: just the printer names, for startup logging ---
   // Returns: Promise<string[]>
   getAvailablePrinters: () => ipcRenderer.invoke('get-available-printers'),
