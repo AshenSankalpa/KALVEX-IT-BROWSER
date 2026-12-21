@@ -12,6 +12,7 @@ const { ROLL_SHRINK_CSS, measurePrintHeight, rollHeightFor, isSheetPrinter } = r
 const { createA4Target } = require('./a4-printer');
 const { createSavedLogin, registerSavedLoginIpc } = require('./saved-login');
 const { registerHardReloadIpc } = require('./hard-reload');
+const { classifyKickFailure, formatKickLog, appendKickLog } = require('./drawer-kick');
 const { createReportPrinter } = require('./report-print');
 const lanPrinter = require('./lan-printer');
 const { createCustomerDisplay } = require('./customer-display');
@@ -606,6 +607,30 @@ async function sendRawToPrinter(printerName, bytes) {
 
 // ---- Cash drawer -------------------------------------------------------
 
+// What Windows says about a queue, asked only after a kick failed, so a
+// technician can see its driver, port and state. Resolves null on any problem.
+function queryQueueDetails(printerName) {
+  const command = [
+    '$p = Get-Printer -Name $env:KICK_PRINTER -ErrorAction Stop',
+    '$same = @(Get-Printer | Where-Object { $_.PortName -eq $p.PortName -and $_.Name -ne $p.Name } | ForEach-Object { $_.Name })',
+    "[pscustomobject]@{ port = $p.PortName; driver = $p.DriverName; status = [string]$p.PrinterStatus; offline = [bool]$p.WorkOffline; processor = [string]$p.PrintProcessor; datatype = [string]$p.Datatype; sharesPort = $same } | ConvertTo-Json -Compress"
+  ].join('; ');
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+      { windowsHide: true, timeout: 6000, env: { ...process.env, KICK_PRINTER: printerName } },
+      (err, stdout) => {
+        try { resolve(err ? null : JSON.parse(String(stdout).trim())); } catch (parseErr) { resolve(null); }
+      });
+  });
+}
+
+// One line per kick in the app's data folder (drawer-kick.log), and on failure in the console.
+function recordKick(entry) {
+  const line = formatKickLog(entry);
+  if (!entry.ok) console.error(`open-cash-drawer: ${line}`);
+  try { appendKickLog(path.join(app.getPath('userData'), 'drawer-kick.log'), line, fs); } catch (err) { /* no log */ }
+}
+
 async function kickCashDrawer(payload) {
   // A bare string is taken as the printer name — without this, a caller
   // passing 'KitchenPrinter' would be ignored and silently kick the cashier.
@@ -619,16 +644,27 @@ async function kickCashDrawer(payload) {
   const { matched: deviceName, available } = await resolvePrinterName(requestedDeviceName);
   if (!deviceName) {
     const error = `Target printer "${requestedDeviceName}" not found or offline. Cash drawer kick rejected to prevent misrouting. Available: ${available.join(', ') || '(none detected)'}`;
-    console.error(`open-cash-drawer: ${error}`);
-    return { success: false, error };
+    recordKick({ ok: false, skipped: true, requested: requestedDeviceName, kind: 'routing', error });
+    return {
+      success: false, error, skipped: true, kind: 'routing', requested: requestedDeviceName, available,
+      hint: 'No installed printer has this name, so nothing was sent. Choose the printer again in Hardware Setup.'
+    };
   }
 
+  const started = Date.now();
   const result = await sendRawToPrinter(deviceName, CASH_DRAWER_KICK_BYTES);
+  const ms = Date.now() - started;
   if (!result.success) {
     const error = `Cash drawer kick failed on "${deviceName}": ${result.error}`;
-    console.error(`open-cash-drawer: ${error}`);
-    return { success: false, error };
+    const why = classifyKickFailure(result.error);
+    const queue = await queryQueueDetails(deviceName);
+    recordKick({ ok: false, requested: requestedDeviceName, printer: deviceName, ...queue, ...why, ms, error: result.error });
+    return {
+      success: false, error, kind: why.kind, stage: why.stage, win32: why.win32, reason: why.reason, hint: why.hint,
+      printer: deviceName, port: queue?.port, driver: queue?.driver, queueStatus: queue?.status, sharesPort: queue?.sharesPort
+    };
   }
+  recordKick({ ok: true, requested: requestedDeviceName, printer: deviceName, ms });
   return { success: true };
 }
 
