@@ -173,6 +173,14 @@ async function run() {
   popup.destroy();
   console.log('ok  other same-site popups are ordinary windows');
 
+  // A popup for another site still opens, without the terminal bridge.
+  await page(main, `window.open('${pos.replace('127.0.0.1', 'localhost')}/elsewhere', '_blank'); true`);
+  await until(() => others().length === 2 && others().some((w) => w !== child && w.webContents.getURL().endsWith('/elsewhere')), 'other-site popup');
+  const outside = others().find((w) => w !== child);
+  assert.strictEqual(await page(outside, 'typeof window.electronAPI'), 'undefined');
+  outside.destroy();
+  console.log('ok  an other-site popup gets no terminal API');
+
   let allClosed = false;
   app.once('window-all-closed', () => { allClosed = true; });
   main.close();

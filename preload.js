@@ -3,35 +3,55 @@ const { contextBridge, ipcRenderer } = require('electron');
 // --- Hardware setup backup (see hardware-mirror.js) ---
 // Reads only the hardware part of the page's session store, so sign-in tokens
 // never leave the page. Storage can be unavailable on error pages, hence try.
-function readHardwareSetup() {
-  let live = null;
-  try {
-    live = JSON.parse(localStorage.getItem('virel-pos-storage')).state.hardware || null;
-  } catch (err) { /* no session store (signed out / expired) */ }
-  return {
-    saved: localStorage.getItem('virel-hardware-config'),
-    assignments: localStorage.getItem('terminal_hardware_config'),
-    live
-  };
+// The session store can be megabytes (offline products and customers), so it is
+// parsed only after it changed, and then at most every PARSE_EVERY_MS unless the
+// hardware keys changed too.
+const PARSE_EVERY_MS = 10000;
+const RESYNC_EVERY_MS = 30000; // in case the app side could not store it
+let parsed = { raw: undefined, live: null, at: 0, keys: '' };
+let synced = { signature: '', at: 0 };
+let syncing = false;
+
+function readHardwareSetup(force) {
+  const saved = localStorage.getItem('virel-hardware-config');
+  const assignments = localStorage.getItem('terminal_hardware_config');
+  const keys = JSON.stringify([saved, assignments]);
+  const raw = localStorage.getItem('virel-pos-storage');
+  if (raw !== parsed.raw && (force || keys !== parsed.keys || Date.now() - parsed.at >= PARSE_EVERY_MS)) {
+    let live = null;
+    try {
+      live = JSON.parse(raw).state.hardware || null;
+    } catch (err) { /* no session store (signed out / expired) */ }
+    parsed = { raw, live, at: Date.now(), keys };
+  }
+  return { saved, assignments, live: parsed.live };
 }
 
 function writeHardwareSetup(writes) {
   for (const [key, value] of Object.entries(writes || {})) localStorage.setItem(key, value);
 }
 
-async function syncHardwareSetup() {
+async function syncHardwareSetup(force) {
+  if (syncing && !force) return;
+  syncing = true;
   try {
-    writeHardwareSetup(await ipcRenderer.invoke('hardware-mirror-sync', readHardwareSetup()));
-  } catch (err) { /* retried on the next tick */ }
+    const setup = readHardwareSetup(force);
+    const signature = JSON.stringify(setup);
+    if (!force && signature === synced.signature && Date.now() - synced.at < RESYNC_EVERY_MS) return;
+    writeHardwareSetup(await ipcRenderer.invoke('hardware-mirror-sync', setup));
+    synced = { signature, at: Date.now() };
+  } catch (err) { /* retried on the next tick */ } finally {
+    syncing = false;
+  }
 }
 
 try {
-  writeHardwareSetup(ipcRenderer.sendSync('hardware-mirror-load', readHardwareSetup()));
+  writeHardwareSetup(ipcRenderer.sendSync('hardware-mirror-load', readHardwareSetup(true)));
 } catch (err) {
   console.warn('[Hardware] could not restore the saved setup:', err.message);
 }
-setInterval(syncHardwareSetup, 2000);
-window.addEventListener('pagehide', syncHardwareSetup);
+setInterval(() => syncHardwareSetup(false), 2000);
+window.addEventListener('pagehide', () => syncHardwareSetup(true));
 
 contextBridge.exposeInMainWorld('electronAPI', {
   // --- Legacy handlers (kept for backward compatibility with existing POS code) ---
@@ -50,7 +70,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // positional-args support like printReceiptSilent below), so this stays
   // single-argument by design — call it as sendPrintJob({...}), one object.
   sendPrintJob: (data) => {
-    console.log('[IPC RAW ARGS] sendPrintJob called with:', data);
     return ipcRenderer.invoke('print-silent-job', data);
   },
 
@@ -124,7 +143,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Returns: Promise<{ success: boolean, error: string | null }>
   // Same exact-match-only printer resolution as sendPrintJob above.
   printReceiptSilent: (...args) => {
-    console.log('[IPC RAW ARGS] printReceiptSilent called with:', args);
     return ipcRenderer.invoke('print-receipt-silent', ...args);
   },
 

@@ -52,6 +52,16 @@ is not copied: keep it where it is.
 
 `url` is `kalvex-media://promo/<id>`. It answers 404 if the file is gone.
 
+## Security and recovery
+
+- Printing, cash drawer and other terminal commands answer only the POS site.
+- The installed app has no developer tools and will not start with remote debugging.
+- Crashes, hangs and locks are noted in `%APPDATA%\virel-pos\app-events.log`.
+- Optional idle lock: in `%APPDATA%\virel-pos\terminal-security.json` set
+  `"idleLockMinutes"` to 1-240 and restart. Windows then locks after that long
+  without input. It is `0` (off) by default, and only protects the till if the
+  Windows account has a password.
+
 ## Building a release
 
 Set the version in `package.json`, then build from a short path such as
