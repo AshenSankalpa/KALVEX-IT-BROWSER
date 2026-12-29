@@ -5,6 +5,10 @@ const { shell } = require('electron');
 const { SCHEME, addPage } = require('./print-page');
 
 const RETRY_DELAYS_MS = [5000, 10000, 20000, 30000];
+const CRASH_WINDOW_MS = 5 * 60 * 1000;
+const CRASH_LIMIT = 3;
+const CRASH_DELAY_MS = 2000;
+const CRASH_BACKOFF_MS = 60000;
 const HANDOFF_PROTOCOLS = new Set(['mailto:', 'tel:', 'sms:']);
 
 function parse(url) {
@@ -22,7 +26,7 @@ function guardNavigation(win, appUrl, { customerDisplay } = {}) {
     if (target && (target.origin === origin || target.protocol === `${SCHEME}:`)) return;
     event.preventDefault();
     if (target && HANDOFF_PROTOCOLS.has(target.protocol)) shell.openExternal(url);
-    else console.warn(`[Window] blocked navigation away from the POS: ${url}`);
+    else console.warn(`[Window] blocked navigation away from the POS: ${target ? `${target.protocol}//${target.host}${target.pathname}` : '(unreadable address)'}`);
   };
   win.webContents.on('will-navigate', (event, url) => onNavigate(event, url));
   win.webContents.on('will-redirect', (event, url, isInPlace, isMainFrame) => {
@@ -61,11 +65,12 @@ function offlinePage(appUrl) {
 </body></html>`;
 }
 
-function recoverFromFailures(win, appUrl) {
+function recoverFromFailures(win, appUrl, { logEvent = () => {}, now = Date.now } = {}) {
   const origin = new URL(appUrl).origin;
   const offline = addPage(offlinePage(appUrl)); // kept for the life of the app
   let attempts = 0;
   let timer = null;
+  let crashes = [];
 
   const retryLater = () => {
     if (timer) return;
@@ -102,11 +107,17 @@ function recoverFromFailures(win, appUrl) {
 
   win.webContents.on('render-process-gone', (event, details) => {
     if (details.reason === 'clean-exit') return;
-    console.error(`[Window] page process ended (${details.reason}); reloading`);
+    crashes = [...crashes.filter((at) => now() - at < CRASH_WINDOW_MS), now()];
+    const delay = crashes.length > CRASH_LIMIT ? CRASH_BACKOFF_MS : CRASH_DELAY_MS;
+    console.error(`[Window] page process ended (${details.reason}); reloading in ${delay / 1000}s`);
+    logEvent('page-gone', { reason: details.reason, exitCode: details.exitCode, recent: crashes.length });
     setTimeout(() => {
       if (!win.isDestroyed()) win.loadURL(appUrl).catch(() => {});
-    }, 2000);
+    }, delay);
   });
+  // Recorded only: a long print can look like a hang, so nothing is killed.
+  win.webContents.on('unresponsive', () => logEvent('page-unresponsive'));
+  win.webContents.on('responsive', () => logEvent('page-responsive'));
 }
 
 module.exports = { guardNavigation, recoverFromFailures };

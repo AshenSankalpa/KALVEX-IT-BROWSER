@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage, screen, protocol } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage, screen, protocol, powerMonitor, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -6,7 +6,12 @@ const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const Store = require('electron-store');
 const { createHardwareMirror } = require('./hardware-mirror');
-const { registerPrintScheme, servePrintPages, loadPrintHtml, printOnce } = require('./print-page');
+const { SCHEME: PRINT_SCHEME, registerPrintScheme, servePrintPages, loadPrintHtml, printOnce } = require('./print-page');
+const { guardIpc } = require('./ipc-guard');
+const { lockProduction } = require('./production-lock');
+const { createIdleLock } = require('./idle-lock');
+const { logAppEvent } = require('./app-log');
+const { createStorageRecovery, registerStorageFailureIpc } = require('./storage-recovery');
 const { guardNavigation, recoverFromFailures } = require('./window-safety');
 const { ROLL_SHRINK_CSS, measurePrintHeight, rollHeightFor, isSheetPrinter } = require('./print-layout');
 const { createA4Target } = require('./a4-printer');
@@ -28,6 +33,12 @@ registerPrintScheme([MEDIA_PRIVILEGES]);
 // No application menu: Electron's default one carries reload, developer tools,
 // zoom and close shortcuts that a till must not react to.
 Menu.setApplicationMenu(null);
+lockProduction(app);
+
+const ipc = guardIpc(ipcMain, { appUrl: POS_URL, recoveryScheme: PRINT_SCHEME, getMainWindow: () => mainWindow });
+const logEvent = (name, fields) => logAppEvent(app, name, fields);
+process.on('uncaughtExceptionMonitor', (err) => logEvent('main-exception', { name: err?.name }));
+app.on('child-process-gone', (event, details) => logEvent('child-process-gone', { type: details.type, reason: details.reason }));
 
 // A second copy would fight over the same storage and printers.
 const isPrimaryInstance = app.requestSingleInstanceLock();
@@ -61,12 +72,14 @@ function createWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
+      devTools: !app.isPackaged,
       preload: path.join(__dirname, 'preload.js')
     }
   });
 
   guardNavigation(mainWindow, POS_URL, { customerDisplay });
-  recoverFromFailures(mainWindow, POS_URL);
+  recoverFromFailures(mainWindow, POS_URL, { logEvent });
   mainWindow.loadURL(POS_URL).catch((err) => console.error('[Window] first load failed:', err.message));
 
   // Web App එකෙන් window.print() කැඳවූ විටද Cashier Silent Print ක්‍රියාත්මක වීම
@@ -291,7 +304,7 @@ function createWindow() {
 }
 
 // System Printers ලැයිස්තුව ලබාගැනීම (dynamic discovery: name, displayName, isDefault, status)
-ipcMain.handle('get-system-printers', async () => {
+ipc.handle('get-system-printers', async () => {
   try {
     const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
     if (!win) return [];
@@ -315,7 +328,7 @@ ipcMain.handle('get-system-printers', async () => {
 // already covers this with richer per-printer detail (displayName,
 // isDefault, status); this is a thinner, simpler companion for a quick
 // startup log line rather than a UI printer picker.
-ipcMain.handle('get-available-printers', async () => {
+ipc.handle('get-available-printers', async () => {
   try {
     const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
     if (!win) return [];
@@ -668,7 +681,7 @@ async function kickCashDrawer(payload) {
   return { success: true };
 }
 
-ipcMain.handle('open-cash-drawer', (event, payload) => kickCashDrawer(payload));
+ipc.handle('open-cash-drawer', (event, payload) => kickCashDrawer(payload));
 
 // ---- print-raw-silent --------------------------------------------------
 //
@@ -795,22 +808,22 @@ async function printRawSilentJob(data, ...rest) {
   }
 }
 
-ipcMain.handle('print-raw-silent', (event, data, ...rest) => printRawSilentJob(data, ...rest));
+ipc.handle('print-raw-silent', (event, data, ...rest) => printRawSilentJob(data, ...rest));
 
 // Kiosk toggle for touch terminals (same effect as the Ctrl+Shift+K shortcut)
-ipcMain.handle('toggle-kiosk', () => {
+ipc.handle('toggle-kiosk', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
   const next = !mainWindow.isKiosk();
   mainWindow.setKiosk(next);
   return next;
 });
 
-ipcMain.handle('is-kiosk', () => {
+ipc.handle('is-kiosk', () => {
   return !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isKiosk();
 });
 
 // Touch-friendly window controls (same effect as the existing Ctrl+M / Ctrl+Q shortcuts)
-ipcMain.handle('minimize-window', () => {
+ipc.handle('minimize-window', () => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.minimize();
   }
@@ -818,7 +831,7 @@ ipcMain.handle('minimize-window', () => {
 
 // Toggles maximize/restore and returns the resulting state. No-op while in
 // kiosk mode — kiosk is already full-screen, and maximize() fights with it.
-ipcMain.handle('maximize-window', () => {
+ipc.handle('maximize-window', () => {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isKiosk()) return false;
   if (mainWindow.isMaximized()) {
     mainWindow.unmaximize();
@@ -828,7 +841,7 @@ ipcMain.handle('maximize-window', () => {
   return mainWindow.isMaximized();
 });
 
-ipcMain.handle('close-window', () => {
+ipc.handle('close-window', () => {
   app.quit();
 });
 
@@ -877,7 +890,7 @@ const printReport = createReportPrinter({
   notify: (message) => showHardwareToast(message)
 });
 
-ipcMain.on('print-receipt', async (event, options = {}) => {
+ipc.on('print-receipt', async (event, options = {}) => {
   // This channel always targets the CASHIER station (it does not read any
   // printer-name field from options) — logged explicitly so this is visible
   // on every call, not just inferred from behavior. The name comes from the
@@ -909,7 +922,7 @@ async function printHtmlInHiddenWindow(html, deviceName, label) {
 }
 
 // 2. KITCHEN KOT AUTO-PRINT
-ipcMain.on('print-kot', async (event, kotHtml) => {
+ipc.on('print-kot', async (event, kotHtml) => {
   const kitchenPrinter = DEFAULT_DEVICE_NAMES.kitchen;
   console.log(`[Electron Print] print-kot (legacy, kitchen station) — deviceName: ${kitchenPrinter}`);
   const { matched, available } = await resolvePrinterName(kitchenPrinter);
@@ -922,7 +935,7 @@ ipcMain.on('print-kot', async (event, kotHtml) => {
 });
 
 // 3. BARCODE STICKER LABEL AUTO-PRINT
-ipcMain.on('print-barcode', async (event, barcodeHtml) => {
+ipc.on('print-barcode', async (event, barcodeHtml) => {
   const barcodePrinter = DEFAULT_DEVICE_NAMES.barcode;
   console.log(`[Electron Print] print-barcode (legacy, barcode station) — deviceName: ${barcodePrinter}`);
   const { matched, available } = await resolvePrinterName(barcodePrinter);
@@ -1329,7 +1342,7 @@ async function runStartupHardwareCheck() {
   }
 }
 
-ipcMain.handle('get-hardware-config', () => ({
+ipc.handle('get-hardware-config', () => ({
   ...readHardwareConfig(),
   effectivePrinters: { ...DEFAULT_DEVICE_NAMES },
   persisted: !!hardwareStore
@@ -1341,7 +1354,7 @@ ipcMain.handle('get-hardware-config', () => ({
 //   preferences   replaces the whole saved object
 // A printer that isn't installed right now is still saved (it may simply be
 // switched off) — the returned status says so.
-ipcMain.handle('save-hardware-config', async (event, partial) => {
+ipc.handle('save-hardware-config', async (event, partial) => {
   if (!hardwareStore) {
     return { success: false, error: 'Hardware config storage is unavailable, so settings cannot be saved.' };
   }
@@ -1374,7 +1387,7 @@ ipcMain.handle('save-hardware-config', async (event, partial) => {
   }
 });
 
-ipcMain.handle('check-hardware', async () => {
+ipc.handle('check-hardware', async () => {
   try {
     return await checkAndAnnounceHardware();
   } catch (err) {
@@ -1618,7 +1631,7 @@ async function printSilentJob({ type, htmlContent, settings = {} } = {}) {
   });
 }
 
-ipcMain.handle('print-silent-job', async (event, data) => {
+ipc.handle('print-silent-job', async (event, data) => {
   try {
     return await printSilentJob(data || {});
   } catch (err) {
@@ -1634,7 +1647,6 @@ ipcMain.handle('print-silent-job', async (event, data) => {
 // ============================================================
 
 async function printReceiptSilentJob(payload, ...args) {
-  console.log('[IPC RAW ARGS]', payload, ...args);
   let printWin = null;
   try {
     let html = '';
@@ -1913,7 +1925,7 @@ async function printReceiptSilentJob(payload, ...args) {
   }
 }
 
-ipcMain.handle('print-receipt-silent', (event, payload, ...args) => printReceiptSilentJob(payload, ...args));
+ipc.handle('print-receipt-silent', (event, payload, ...args) => printReceiptSilentJob(payload, ...args));
 
 // ============================================================
 // UNIFIED ENTRY POINT (print-thermal) — window.electronAPI.printThermalReceipt
@@ -1934,7 +1946,7 @@ ipcMain.handle('print-receipt-silent', (event, payload, ...args) => printReceipt
 // The drawer is kicked even if the print itself failed: a cash sale still
 // needs the drawer open, and blocking it on a receipt failure would stall
 // the till. Both outcomes are reported separately.
-ipcMain.handle('print-thermal', async (event, payload, ...args) => {
+ipc.handle('print-thermal', async (event, payload, ...args) => {
   const printResult = await printReceiptSilentJob(payload, ...args);
 
   const wantsDrawer = !!payload && typeof payload === 'object' && !!(payload.openDrawer || payload.kickDrawer);
@@ -1995,7 +2007,7 @@ function confirmAndResetHardware() {
   return hardwareResetPrompt;
 }
 
-ipcMain.handle('reset-hardware-config', () => confirmAndResetHardware());
+ipc.handle('reset-hardware-config', () => confirmAndResetHardware());
 
 // Network printers. Only the POS page itself may ask.
 function fromPosPage(event) {
@@ -2029,7 +2041,7 @@ const promoMedia = createPromoMedia({
     return mediaStore;
   }
 });
-registerPromoMediaIpc(ipcMain, promoMedia, {
+registerPromoMediaIpc(ipc, promoMedia, {
   allowed: fromMainPage,
   pickFile: async (extensions) => {
     const picked = await dialog.showOpenDialog(mainWindow, {
@@ -2040,26 +2052,66 @@ registerPromoMediaIpc(ipcMain, promoMedia, {
     return picked.canceled ? null : picked.filePaths[0];
   }
 });
-ipcMain.handle('print-page-to-printer', (event, { printerName, landscape } = {}) => (
+ipc.handle('print-page-to-printer', (event, { printerName, landscape } = {}) => (
   fromMainPage(event)
     ? printReport.toPrinter(event.sender, String(printerName || ''), landscape)
     : { success: false, error: 'Not allowed.' }
 ));
-registerSavedLoginIpc(ipcMain, createSavedLogin({ safeStorage, getStore: getLoginStore }), fromMainPage);
-registerHardReloadIpc(ipcMain, fromMainPage);
+registerSavedLoginIpc(ipc, createSavedLogin({ safeStorage, getStore: getLoginStore }), fromMainPage);
+registerHardReloadIpc(ipc, fromMainPage);
 
-ipcMain.handle('probe-lan-printer', (event, { host, port } = {}) => (
+ipc.handle('probe-lan-printer', (event, { host, port } = {}) => (
   fromPosPage(event) ? lanPrinter.probe(host, port) : { success: false, message: 'Not allowed.' }
 ));
 
-ipcMain.handle('print-raw-lan', async (event, { host, port, base64Data } = {}) => {
+ipc.handle('print-raw-lan', async (event, { host, port, base64Data } = {}) => {
   if (!fromPosPage(event)) return { success: false, error: 'Not allowed.' };
   const result = await lanPrinter.sendRaw(host, port, Buffer.from(String(base64Data || ''), 'base64'));
   return { success: result.success, message: result.message, error: result.success ? undefined : result.message };
 });
 
-app.whenReady().then(() => {
+// Off by default; see idle-lock.js. The file is created on first run so that it
+// is easy to find: %APPDATA%\\virel-pos\\terminal-security.json
+function startIdleLock() {
+  try {
+    const settings = new Store({ name: 'terminal-security', defaults: { idleLockMinutes: 0 }, clearInvalidConfig: true });
+    if (!fs.existsSync(settings.path)) settings.set('idleLockMinutes', 0);
+    createIdleLock({
+      minutes: settings.get('idleLockMinutes'),
+      getIdleSeconds: () => powerMonitor.getSystemIdleTime(),
+      lock: () => {
+        logEvent('idle-lock');
+        execFile('rundll32.exe', ['user32.dll,LockWorkStation'], (err) => {
+          if (err) console.warn('[Lock] could not lock Windows:', err.message);
+        });
+      }
+    }).start();
+  } catch (err) {
+    console.error('[Lock] idle lock is off (the POS continues):', err.message);
+  }
+}
+
+// Copies of the browser data go beside the profile, not inside it (see storage-recovery.js).
+let storageRecovery;
+function setupStorageRecovery() {
+  const userData = app.getPath('userData');
+  storageRecovery = createStorageRecovery({ userData, root: `${userData}-recovery`, log: logEvent });
+  registerStorageFailureIpc(ipc, {
+    recovery: storageRecovery,
+    flush: () => session.defaultSession.flushStorageData(),
+    log: logEvent
+  });
+}
+
+app.whenReady().then(async () => {
   if (!isPrimaryInstance) return;
+  try {
+    setupStorageRecovery();
+    // A save failed last time: copy before the page opens the files, waiting at most 15s.
+    await Promise.race([storageRecovery.runPending(), new Promise((resolve) => setTimeout(resolve, 15000))]);
+  } catch (err) {
+    console.error('[Storage] recovery copy is unavailable (the POS continues):', err.message);
+  }
   servePrintPages();
   protocol.handle(MEDIA_SCHEME, promoMedia.serve);
   // Saved printer selection must be live before the first print request can
@@ -2067,6 +2119,15 @@ app.whenReady().then(() => {
   initHardwareStore();
   applyPrinterMapping();
   createWindow();
+  startIdleLock();
+  if (storageRecovery && !storageRecovery.isWritable()) {
+    logEvent('userdata-not-writable');
+    dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      message: 'This computer cannot save the terminal data.',
+      detail: 'Check that the disk is not full and that no security software is blocking the app. Bills may not be kept after a restart.'
+    }).catch(() => {});
+  }
 
   // Deferred so it doesn't compete with the POS page loading and the startup
   // hardware check; harmless if raw printing is never used (idle PowerShell).
@@ -2079,7 +2140,7 @@ app.whenReady().then(() => {
   // restarts without the cashier tapping a button. See updater.js.
   try {
     const { createUpdater } = require('./updater');
-    createUpdater({ getWindow: () => mainWindow }).start();
+    createUpdater({ getWindow: () => mainWindow, ipc }).start();
   } catch (err) {
     console.error('[Updater] could not start (the POS is unaffected, but updates are off):', err);
   }

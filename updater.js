@@ -42,7 +42,7 @@ function friendlyError(message) {
 //   getWindow()    returns the window to show notices in
 //   forceActive    TESTS ONLY — lets an unpackaged run use the updater
 //   feed           TESTS ONLY — overrides the update feed (e.g. a local server)
-function createUpdater({ getWindow, forceActive = false, feed = null } = {}) {
+function createUpdater({ getWindow, forceActive = false, feed = null, ipc = ipcMain } = {}) {
   const log = {
     info: (m) => console.log('[Updater]', m),
     warn: (m) => console.warn('[Updater]', m),
@@ -283,10 +283,10 @@ function createUpdater({ getWindow, forceActive = false, feed = null } = {}) {
     if (started) return;
     started = true;
 
-    ipcMain.handle('update-check', () => checkForUpdates({ manual: true }));
-    ipcMain.handle('update-download', () => downloadUpdate());
-    ipcMain.handle('update-install', () => installUpdate());
-    ipcMain.handle('update-get-state', () => ({ ...state }));
+    ipc.handle('update-check', () => checkForUpdates({ manual: true }));
+    ipc.handle('update-download', () => downloadUpdate());
+    ipc.handle('update-install', () => installUpdate());
+    ipc.handle('update-get-state', () => ({ ...state }));
 
     if (!isActive()) {
       log.info('running unpackaged — automatic update checks are off');
@@ -304,7 +304,7 @@ function createUpdater({ getWindow, forceActive = false, feed = null } = {}) {
     clearTimeout(retryTimer);
     autoUpdater.removeAllListeners();
     for (const channel of ['update-check', 'update-download', 'update-install', 'update-get-state']) {
-      try { ipcMain.removeHandler(channel); } catch (err) { /* not registered */ }
+      try { ipc.removeHandler(channel); } catch (err) { /* not registered */ }
     }
   }
 
