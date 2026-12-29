@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage, screen, protocol, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, safeStorage, screen, protocol, powerMonitor, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -11,6 +11,7 @@ const { guardIpc } = require('./ipc-guard');
 const { lockProduction } = require('./production-lock');
 const { createIdleLock } = require('./idle-lock');
 const { logAppEvent } = require('./app-log');
+const { createStorageRecovery, registerStorageFailureIpc } = require('./storage-recovery');
 const { guardNavigation, recoverFromFailures } = require('./window-safety');
 const { ROLL_SHRINK_CSS, measurePrintHeight, rollHeightFor, isSheetPrinter } = require('./print-layout');
 const { createA4Target } = require('./a4-printer');
@@ -2090,8 +2091,27 @@ function startIdleLock() {
   }
 }
 
-app.whenReady().then(() => {
+// Copies of the browser data go beside the profile, not inside it (see storage-recovery.js).
+let storageRecovery;
+function setupStorageRecovery() {
+  const userData = app.getPath('userData');
+  storageRecovery = createStorageRecovery({ userData, root: `${userData}-recovery`, log: logEvent });
+  registerStorageFailureIpc(ipc, {
+    recovery: storageRecovery,
+    flush: () => session.defaultSession.flushStorageData(),
+    log: logEvent
+  });
+}
+
+app.whenReady().then(async () => {
   if (!isPrimaryInstance) return;
+  try {
+    setupStorageRecovery();
+    // A save failed last time: copy before the page opens the files, waiting at most 15s.
+    await Promise.race([storageRecovery.runPending(), new Promise((resolve) => setTimeout(resolve, 15000))]);
+  } catch (err) {
+    console.error('[Storage] recovery copy is unavailable (the POS continues):', err.message);
+  }
   servePrintPages();
   protocol.handle(MEDIA_SCHEME, promoMedia.serve);
   // Saved printer selection must be live before the first print request can
@@ -2100,6 +2120,14 @@ app.whenReady().then(() => {
   applyPrinterMapping();
   createWindow();
   startIdleLock();
+  if (storageRecovery && !storageRecovery.isWritable()) {
+    logEvent('userdata-not-writable');
+    dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      message: 'This computer cannot save the terminal data.',
+      detail: 'Check that the disk is not full and that no security software is blocking the app. Bills may not be kept after a restart.'
+    }).catch(() => {});
+  }
 
   // Deferred so it doesn't compete with the POS page loading and the startup
   // hardware check; harmless if raw printing is never used (idle PowerShell).

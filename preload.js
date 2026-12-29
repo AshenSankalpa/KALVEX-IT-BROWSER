@@ -123,6 +123,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Stored data and the customer display are untouched.
   hardReload: () => ipcRenderer.invoke('hard-reload'),
 
+  // The page could not save the till: the app copies the browser data aside.
+  reportStorageFailure: (info) => ipcRenderer.invoke('storage-failure', { reason: info && info.reason }),
+
   // --- Quick diagnostic: just the printer names, for startup logging ---
   // Returns: Promise<string[]>
   getAvailablePrinters: () => ipcRenderer.invoke('get-available-printers'),
